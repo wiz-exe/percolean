@@ -13,9 +13,9 @@ if (!(wanted in NETWORKS)) throw new Error(`NEXT_PUBLIC_NETWORK is "${wanted}". 
 export const NETWORK = wanted as NetworkName;
 export const ADDRESSES: { rpc: string; pad: string; core: string; table: string } = NETWORKS[NETWORK];
 export const IS_MAINNET = NETWORK === "mainnet";
-/// False until the programs are deployed and their addresses are in `networks`. Until then the pages are there, but nothing is
-/// read from the chain and nothing can be sent.
-export const IS_OPEN = ADDRESSES.pad !== "";
+/// False until the programs are deployed. The lookup table is the last thing that a deployment makes. Until then the pages are
+/// there, but nothing is read from the chain and nothing can be sent.
+export const IS_OPEN = ADDRESSES.table !== "";
 
 /// The address of the RPC node. It is part of the page, so a secret key does not belong in it.
 export const RPC_URL = (process.env.NEXT_PUBLIC_RPC_URL || ADDRESSES.rpc).replace(/\/+$/, "");

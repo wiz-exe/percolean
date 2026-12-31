@@ -3,9 +3,9 @@ import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { type Addresses, ATA_PROGRAM, METADATA_PROGRAM, SYSTEM_PROGRAM, TOKEN_PROGRAM } from "./addresses.ts";
 import { call, pack, r, s, w, ws } from "./wire.ts";
 
-/** The associated token account of `owner`, paid by himself. It does nothing if the account exists. */
-export function createTokens(at: Addresses, a: { owner: PublicKey; mint: PublicKey }): TransactionInstruction {
-  const keys = [ws(a.owner), w(at.tokens(a.owner, a.mint)), r(a.owner), r(a.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)];
+/** The associated token account of `owner`, paid by himself or by `payer`. It does nothing if the account exists. */
+export function createTokens(at: Addresses, a: { owner: PublicKey; mint: PublicKey; payer?: PublicKey }): TransactionInstruction {
+  const keys = [ws(a.payer ?? a.owner), w(at.tokens(a.owner, a.mint)), r(a.owner), r(a.mint), r(SYSTEM_PROGRAM), r(TOKEN_PROGRAM)];
   return call(ATA_PROGRAM, keys, pack(1));
 }
 

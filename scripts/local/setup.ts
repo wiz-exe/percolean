@@ -14,42 +14,13 @@ import {
   createTokens,
   pack,
   pad,
-  r,
-  s,
-  sharedAddresses,
   w,
   ws,
 } from "../../sdk/src/index.ts";
+import { TERMS, makeTable } from "../terms.ts";
 import { NETWORK_FILE, admin, fund, issuer, keyOf, network, rpc, sendAs } from "./chain.ts";
 
-const COIN = 1_000_000n;
-const tier = (im: bigint, mm: bigint, liq: bigint, step: bigint, maxLong: bigint, maxShort: bigint) => {
-  return { im, mm, liq, step, maxLong, maxShort };
-};
-
-/** SPEC 3. */
-const TERMS: pad.Terms = {
-  x0: 3_036_368_463n,
-  y0: 1_019_400_000n * COIN,
-  sale: 753_400_000n * COIN,
-  lp: 196_600_000n * COIN,
-  stock: 50_000_000n * COIN,
-  feeBps: 100n,
-  feeVaultBps: 4_000n,
-  feeCreatorBps: 3_000n,
-  minFee: 10_000n,
-  spreadBps: 50n,
-  spreadCreatorBps: 2_000n,
-  spreadProtocolBps: 2_000n,
-  tiers: [
-    tier(5_000n, 2_500n, 200n, 400n, 300n, 300n),
-    tier(3_334n, 1_800n, 150n, 300n, 300n, 300n),
-    tier(2_000n, 1_200n, 100n, 200n, 300n, 300n),
-  ],
-};
-
 const WALLETS = ["ann", "ben", "cat", "keeper"];
-const TABLES = new PublicKey("AddressLookupTab1e1111111111111111111111111");
 const MINT_SIZE = 82;
 
 const mint = keyOf("usdc mint");
@@ -81,20 +52,10 @@ async function makeConfig(): Promise<void> {
   );
 }
 
-/** The address of a table has the slot in it in which it was made, so every new chain has another one. */
-async function makeTable(): Promise<string> {
+async function tableOf(): Promise<string> {
   if (network.table && (await exists(new PublicKey(network.table)))) return network.table;
-  const slot = BigInt((await rpc.getSlot()) - 1);
-  const [table, bump] = PublicKey.findProgramAddressSync([admin.publicKey.toBytes(), pack(slot)], TABLES);
-  const keys = [w(table), s(admin.publicKey), ws(admin.publicKey), r(SYSTEM_PROGRAM)];
-  const addresses = sharedAddresses(at).map((key) => key.toBytes());
-  await sendAs(
-    [admin],
-    [
-      call(TABLES, keys, pack(0, 0, 0, 0, slot, bump)),
-      call(TABLES, keys, pack(2, 0, 0, 0, BigInt(addresses.length), ...addresses)),
-    ],
-  );
+  const { table, instructions } = makeTable(at, admin.publicKey, BigInt((await rpc.getSlot()) - 1), false);
+  await sendAs([admin], instructions);
   return table.toBase58();
 }
 
@@ -103,7 +64,7 @@ if (!(await exists(at.pad).catch(() => false))) {
 }
 await makeUsdc();
 await makeConfig();
-const table = await makeTable();
+const table = await tableOf();
 const { note, ...known } = network;
 writeFileSync(NETWORK_FILE, `${JSON.stringify({ ...known, usdc: mint.publicKey.toBase58(), table, note }, null, 2)}\n`);
 console.log(`USDC          ${mint.publicKey}`);

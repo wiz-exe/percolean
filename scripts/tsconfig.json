@@ -1,0 +1,9 @@
+{
+  "extends": "../sdk/tsconfig.json",
+  "compilerOptions": {
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "typeRoots": ["../node_modules/@types"]
+  },
+  "include": ["**/*.ts"]
+}

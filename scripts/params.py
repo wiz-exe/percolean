@@ -1,4 +1,5 @@
-"""Writes programs/pad/Pad/Params.lean from networks/<name>.json: the two keys that are fixed in the build.
+"""Writes programs/pad/Pad/Params.lean from networks/<name>.json: the two keys that are fixed in the build. With a second word it writes
+another file.
 
     python scripts/params.py local
 """
@@ -21,7 +22,7 @@ def words(raw: bytes) -> list[str]:
     return [f"0x{int.from_bytes(raw[i:i + 8], 'little'):016x}" for i in range(0, 32, 8)]
 
 
-def main(name: str) -> None:
+def main(name: str, path: str) -> None:
     net = json.loads((ROOT / "networks" / f"{name}.json").read_text(encoding="utf-8"))
     out = [f"/-! Written by `scripts/params.py {name}`. Do not edit. -/", "namespace Pad.Params", ""]
     for what, doc in (("core", "The Percolator Core program that this build works with"), ("admin", "The key that may make the config")):
@@ -29,9 +30,9 @@ def main(name: str) -> None:
         out += [f"abbrev {what}{i} : UInt64 := {w}" for i, w in enumerate(words(key(net[what])))]
         out.append("")
     out += ["end Pad.Params", ""]
-    (ROOT / "programs/pad/Pad/Params.lean").write_text("\n".join(out), encoding="utf-8", newline="\n")
+    pathlib.Path(path).write_text("\n".join(out), encoding="utf-8", newline="\n")
     print(f"Params.lean: core {net['core']}, admin {net['admin']}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "local")
+    main(*(sys.argv[1:] + ["local", ROOT / "programs/pad/Pad/Params.lean"][len(sys.argv) - 1:]))
