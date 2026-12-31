@@ -1,0 +1,22 @@
+{
+  "name": "percolean",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "workspaces": [
+    "sdk",
+    "keeper",
+    "app"
+  ],
+  "scripts": {
+    "site": "npm run dev -w app",
+    "test": "npm test -ws"
+  },
+  "overrides": {
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  }
+}
