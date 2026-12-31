@@ -1,0 +1,397 @@
+@import "tailwindcss";
+
+/* Porcelain: white glaze on a pale wall, painted in cobalt. Celadon green is only up, buy and long; iron red is only down, sell
+   and short; gold is a curve that is sold out, and in a darker step a warning. Nothing else has a hue. See docs/SITE.md. */
+@theme {
+  /* Surfaces: the wall, a place that is pressed into it, the glaze. */
+  --color-wall: #e9eff4;
+  --color-wall-2: #dce6ee;
+  --color-glaze: #fbfdfe;
+  --color-line: #c8d4e2;
+  --color-line-strong: #8fa4c8;
+
+  /* Text. */
+  --color-ink: #14235c;
+  --color-ink-2: #44528a;
+  --color-ink-3: #566290;
+
+  /* The paint, from the line to the palest wash. */
+  --color-cobalt: #1c3488;
+  --color-cobalt-bright: #2f51b5;
+  --color-wash: #5f80cf;
+  --color-pale: #c3d3f1;
+
+  --color-up: #0b7a5e;
+  --color-up-deep: #08614b;
+  --color-down: #b8341f;
+  --color-down-deep: #982816;
+  --color-warn: #7d5a0c;
+  --color-gold: #b5872c;
+
+  /* fonts */
+  --font-display: var(--font-viaoda), ui-serif, Georgia, serif;
+  --font-sans: var(--font-ysabeau), ui-sans-serif, system-ui, sans-serif;
+
+  /* Drawings that CSS repeats: the frame of a panel with its corners turned inward, as around a text on a vase, and one stroke
+     of the brush. */
+  --frame: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' fill='none' stroke='%231c3488'%3E%3Cpath d='M11.75.75h24.5a11 11 0 0 0 11 11v24.5a11 11 0 0 0-11 11h-24.5a11 11 0 0 0-11-11v-24.5a11 11 0 0 0 11-11z' fill='%23fbfdfe' stroke-width='1.5'/%3E%3Cpath d='M14.8 4.25h18.4a14.5 14.5 0 0 0 10.55 10.55v18.4a14.5 14.5 0 0 0-10.55 10.55H14.8A14.5 14.5 0 0 0 4.25 33.2V14.8A14.5 14.5 0 0 0 14.8 4.25z' stroke-width='.6'/%3E%3C/svg%3E");
+  --stroke: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 8' preserveAspectRatio='none'%3E%3Cpath d='M1 5.6C16 2.4 38 1.2 61 1.9S91 2.9 99 1.6C93 4.9 76 5.3 59 5.1S19 6.4 1 5.6z'/%3E%3C/svg%3E");
+}
+
+:root {
+  color-scheme: light;
+  /* Ysabeau is drawn small on its body. */
+  font-size: 106.25%;
+}
+
+@layer base {
+  body {
+    background: var(--color-wall);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-weight: 500;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: var(--color-pale);
+    color: var(--color-ink);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-cobalt);
+    outline-offset: 3px;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+}
+
+@utility num {
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+/* A panel. The frame is drawn in the border. */
+@utility tile {
+  border: 16px solid transparent;
+  border-image: var(--frame) 16 fill / 16px stretch;
+}
+
+/* One stroke of the brush under the thing that is chosen, in the colour of its text. */
+@utility stroke-under {
+  position: relative;
+  &::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 0;
+    height: 7px;
+    background: currentColor;
+    mask: var(--stroke) center / 100% 100% no-repeat;
+  }
+}
+
+@keyframes busy {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  60%,
+  to {
+    clip-path: inset(0);
+  }
+}
+
+@keyframes paint {
+  from {
+    opacity: 0;
+  }
+}
+
+@layer components {
+  /* All lengths inside of a plate follow its width. */
+  .plate {
+    position: relative;
+    display: block;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    container-type: inline-size;
+  }
+  .plate::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    box-shadow:
+      0 0.6cqw 1.2cqw rgb(20 35 92 / 0.18),
+      0 7.5cqw 11cqw -5cqw rgb(20 35 92 / 0.42),
+      0 2.2cqw 4.4cqw -1.6cqw rgb(20 35 92 / 0.16);
+  }
+  .plate > svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  .plate-paint {
+    --line: var(--color-cobalt);
+    --wash: var(--color-wash);
+    --pale: var(--color-pale);
+  }
+  .plate-sketch {
+    --line: #b9c5dc;
+    --wash: #edf2f8;
+    --pale: #f6f9fc;
+    --band: #e3eaf3;
+  }
+  .plate-fresh .plate-paint > * {
+    animation: paint 500ms ease-out backwards;
+    animation-delay: calc(var(--i, 0) * 70ms);
+  }
+  .plate-well {
+    position: absolute;
+    inset: 25%;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    border-radius: 50%;
+    background: var(--color-glaze);
+    color: var(--color-cobalt);
+    font: 400 17cqw/1 var(--font-display);
+  }
+  .plate-print {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    isolation: isolate;
+    /* the print is mixed with white, also while it appears and where a picture is transparent */
+    background: var(--color-glaze);
+  }
+  .plate-print > span {
+    transition: opacity 400ms;
+  }
+  .plate-print:has(img[data-there]) > span {
+    opacity: 0;
+  }
+  .plate-print img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    /* The picture is a print in cobalt. Its own colours come back under the pointer. */
+    filter: grayscale(1) contrast(1.12) brightness(1.06);
+    opacity: 0;
+    transition:
+      filter 300ms,
+      opacity 400ms;
+  }
+  .plate-print img[data-there] {
+    opacity: 1;
+  }
+  .plate-print:has(img[data-there])::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: #20398f;
+    mix-blend-mode: screen;
+    transition: opacity 300ms;
+  }
+  .group:is(:hover, :focus-visible) .plate-print img {
+    filter: none;
+  }
+  .group:is(:hover, :focus-visible) .plate-print::after {
+    opacity: 0;
+  }
+
+  /* The wallet picker of @solana/wallet-adapter-react-ui, styled here in full. Its own styles.css is deliberately not
+     imported: it pulls DM Sans from Google at runtime and brings rounded purple chrome that fights the page. The selectors
+     are the ones WalletModal.js renders (react-ui 0.9.40). */
+  .wallet-adapter-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    overflow-y: auto;
+    opacity: 0;
+    transition: opacity 150ms linear;
+    background: rgb(20 35 92 / 0.45);
+  }
+  .wallet-adapter-modal.wallet-adapter-modal-fade-in {
+    opacity: 1;
+  }
+  .wallet-adapter-modal-overlay {
+    position: fixed;
+    inset: 0;
+  }
+  .wallet-adapter-modal-container {
+    display: flex;
+    min-height: calc(100vh - 6rem);
+    margin: 3rem;
+    align-items: center;
+    justify-content: center;
+  }
+  @media (max-width: 480px) {
+    .wallet-adapter-modal-container {
+      margin: 1rem;
+      min-height: calc(100vh - 2rem);
+    }
+  }
+  .wallet-adapter-modal-wrapper {
+    position: relative;
+    z-index: 61;
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    align-items: stretch;
+    max-width: 24rem;
+    box-sizing: border-box;
+    border: 16px solid transparent;
+    border-image: var(--frame) 16 fill / 16px stretch;
+    font-family: var(--font-sans);
+  }
+  .wallet-adapter-modal-title {
+    margin: 0;
+    padding: 0.75rem 3rem 1rem 0.5rem;
+    font-family: var(--font-display);
+    font-size: 1.75rem;
+    font-weight: 400;
+    line-height: 1.15;
+    text-align: left;
+    color: var(--color-ink);
+  }
+  .wallet-adapter-modal-button-close {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.25rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.625rem;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+  }
+  .wallet-adapter-modal-button-close svg {
+    fill: var(--color-ink-3);
+  }
+  .wallet-adapter-modal-button-close:hover svg {
+    fill: var(--color-ink);
+  }
+  .wallet-adapter-modal-list {
+    margin: 0;
+    padding: 0 0.25rem 0.5rem;
+    width: 100%;
+    box-sizing: border-box;
+    list-style: none;
+  }
+  .wallet-adapter-button {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    height: 3.25rem;
+    padding: 0 0.25rem;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    border-top: 1px solid var(--color-line);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  .wallet-adapter-button:not([disabled]):hover {
+    color: var(--color-cobalt-bright);
+  }
+  .wallet-adapter-button[disabled] {
+    color: var(--color-ink-3);
+    cursor: not-allowed;
+  }
+  .wallet-adapter-button-start-icon,
+  .wallet-adapter-button-start-icon img {
+    display: flex;
+    width: 26px;
+    height: 26px;
+  }
+  .wallet-adapter-button-start-icon {
+    margin-right: 12px;
+  }
+  .wallet-adapter-button-end-icon {
+    margin-left: 12px;
+  }
+  .wallet-adapter-modal-list .wallet-adapter-button span {
+    margin-left: auto;
+    font-size: 0.8125rem;
+    font-weight: 500;
+    color: var(--color-ink-3);
+  }
+  .wallet-adapter-modal-list-more {
+    display: flex;
+    align-items: center;
+    align-self: flex-end;
+    padding: 0.25rem 0.5rem 0.5rem;
+    cursor: pointer;
+    background: transparent;
+    border: none;
+    color: var(--color-ink-2);
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
+  }
+  .wallet-adapter-modal-list-more:hover {
+    color: var(--color-ink);
+  }
+  .wallet-adapter-modal-list-more svg {
+    margin-left: 0.5rem;
+    fill: currentColor;
+    transition: transform 100ms ease;
+  }
+  .wallet-adapter-modal-list-more-icon-rotate {
+    transform: rotate(180deg);
+  }
+  .wallet-adapter-modal-middle {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 0 0.5rem 0.75rem;
+    color: var(--color-ink-2);
+  }
+  .wallet-adapter-modal-middle-button {
+    display: block;
+    width: 100%;
+    margin-top: 1.25rem;
+    padding: 0.75rem;
+    cursor: pointer;
+    background: var(--color-cobalt);
+    border: none;
+    border-radius: 999px;
+    color: #fff;
+    font-family: var(--font-sans);
+    font-size: 1rem;
+    font-weight: 600;
+  }
+  .wallet-adapter-modal-middle-button:hover {
+    background: var(--color-cobalt-bright);
+  }
+  .wallet-adapter-collapse {
+    width: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
