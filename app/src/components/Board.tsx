@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
 import { age, compactDollars, percent } from "@/lib/format";
+import { IS_OPEN } from "@/lib/network";
 import { useNow } from "./hooks";
 import { Plate } from "./Plate";
 import { filled, type CoinRow } from "./types";
@@ -143,6 +144,7 @@ function largest(coins?: CoinRow[]): CoinRow | undefined {
 
 /// One plate at full size beside the headline. With its words it also shows how the small ones are read.
 function Large({ coin: c, empty }: { coin?: CoinRow; empty?: boolean }) {
+  if (!IS_OPEN) return <Plate address="percolean" sold={1} fresh className="mx-auto w-72 lg:w-full lg:max-w-[25rem]" />;
   if (empty) {
     return (
       <Link href="/launch" className="group mx-auto block w-72 text-center lg:w-[22rem]">

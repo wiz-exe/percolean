@@ -18,7 +18,9 @@ export interface LaunchOrder {
 }
 
 /// The form on the left, the plate that comes out of it on the right.
-export function LaunchForm({ tiers, plate, onOther, connected, connecting, onConnect, wallet, receipt, sending = IDLE, onLaunch, children }: {
+export function LaunchForm({ closed, tiers, plate, onOther, connected, connecting, onConnect, wallet, receipt, sending = IDLE, onLaunch, children }: {
+  /// Why nobody can launch now.
+  closed?: string;
   /// The leverage of each tier, for example 2, 3, 5.
   tiers: readonly number[];
   /// The address that the coin will have, which decides what is painted on its plate.
@@ -76,6 +78,7 @@ export function LaunchForm({ tiers, plate, onOther, connected, connecting, onCon
       className="grid grid-cols-1 items-start gap-x-16 gap-y-10 lg:grid-cols-[minmax(0,1fr)_23rem]"
       onSubmit={(e) => {
         e.preventDefault();
+        if (closed) return;
         if (!connected) return onConnect();
         setTried(true);
         if (problem || busy || !("text" in checked) || !picture || firstBuy === undefined) return;
@@ -164,8 +167,8 @@ export function LaunchForm({ tiers, plate, onOther, connected, connecting, onCon
         </div>
 
         <div>
-          <button type="submit" disabled={busy || connecting || (connected && tried && !!problem)} className={`${BUTTON.primary} h-12 w-full text-[1.0625rem]`}>
-            <ButtonText sending={sending}>{!connected ? (connecting ? "Connecting" : "Connect wallet") : tried && problem ? problem : "Launch"}</ButtonText>
+          <button type="submit" disabled={!!closed || busy || connecting || (connected && tried && !!problem)} className={`${BUTTON.primary} h-12 w-full text-[1.0625rem]`}>
+            <ButtonText sending={sending}>{closed ?? (!connected ? (connecting ? "Connecting" : "Connect wallet") : tried && problem ? problem : "Launch")}</ButtonText>
           </button>
           <Sent sending={sending} className="mt-3" />
         </div>

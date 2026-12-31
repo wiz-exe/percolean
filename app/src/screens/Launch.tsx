@@ -13,6 +13,7 @@ import { IDLE, type ReceiptLine, type Sending } from "@/components/types";
 import { Notice } from "@/components/ui";
 import { useAccount } from "@/components/Wallet";
 import { compactCoins, compactDollars, dollars, percent } from "@/lib/format";
+import { IS_OPEN, NOT_OPEN } from "@/lib/network";
 import { sidesOf } from "@/lib/orders";
 import { termsOf } from "@/lib/rows";
 
@@ -109,6 +110,7 @@ export function Launch() {
         </div>
       )}
       <LaunchForm
+        closed={IS_OPEN ? undefined : NOT_OPEN}
         tiers={pad.data?.config.tiers.map((t) => Math.round(10_000 / Number(t.im))) ?? [2, 3, 5]}
         plate={known ? pad.data.at.mint(publicKey, salt).toBase58() : "percolean"}
         onOther={known ? () => setSalt(randomSalt()) : undefined}

@@ -11,18 +11,23 @@ import type { Sending } from "@/components/types";
 import { BUTTON } from "@/components/ui";
 import { useAccount } from "@/components/Wallet";
 import { dollars } from "@/lib/format";
+import { IS_OPEN } from "@/lib/network";
 import { freeOf, positionRow } from "@/lib/orders";
 
 /// The portfolio of the connected wallet.
 export function Mine() {
   const { address, busy, connect } = useAccount();
-  if (address) return <Open key={address} />;
+  if (address && IS_OPEN) return <Open key={address} />;
   return (
     <>
       <h1 className="font-display text-[clamp(2.5rem,2rem+2vw,3.5rem)] leading-none">Portfolio</h1>
-      <button type="button" onClick={connect} disabled={busy} className={`${BUTTON.primary} mt-8 h-12 px-8 text-[1.0625rem]`}>
-        {busy ? "Connecting" : "Connect wallet"}
-      </button>
+      {IS_OPEN ? (
+        <button type="button" onClick={connect} disabled={busy} className={`${BUTTON.primary} mt-8 h-12 px-8 text-[1.0625rem]`}>
+          {busy ? "Connecting" : "Connect wallet"}
+        </button>
+      ) : (
+        <p className="mt-8 text-ink-2">There is nothing to show before the first coin is on mainnet.</p>
+      )}
     </>
   );
 }

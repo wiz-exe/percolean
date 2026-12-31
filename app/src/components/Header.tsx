@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { IS_OPEN } from "@/lib/network";
 import { SITE_NAME } from "@/lib/site";
 import { TestMoney } from "./TestMoney";
 import { WalletButton } from "./Wallet";
@@ -54,9 +55,7 @@ export function Header() {
           <nav aria-label="Pages" className="hidden gap-7 md:flex">
             {links}
           </nav>
-          <div className="ml-auto">
-            <WalletButton />
-          </div>
+          <div className="ml-auto">{IS_OPEN && <WalletButton />}</div>
         </div>
       </header>
       <nav aria-label="Pages" className="flex gap-7 px-5 pb-2 md:hidden">

@@ -10,6 +10,7 @@ import {
   type CoinState,
   type Desk,
   listCoins,
+  NOBODY,
   openLaunchpad,
   PublicKey,
   readCoinHistory,
@@ -30,11 +31,10 @@ import { type Document, readDocument } from "@/lib/document";
 import { entryOf, fillsNeeded } from "@/lib/entry";
 import { shortAddress } from "@/lib/format";
 import { readable } from "@/lib/launch";
-import { ADDRESSES } from "@/lib/network";
+import { ADDRESSES, IS_OPEN } from "@/lib/network";
 import { fillsOf } from "@/lib/rows";
 
-const PAD = new PublicKey(ADDRESSES.pad);
-const CORE = new PublicKey(ADDRESSES.core);
+const [PAD, CORE] = IS_OPEN ? [new PublicKey(ADDRESSES.pad), new PublicKey(ADDRESSES.core)] : [NOBODY, NOBODY];
 
 /// The slot of the last transaction that this page has sent. Every later read has to know it.
 let latest: number | undefined;
@@ -45,7 +45,13 @@ export function sawSlot(slot: number): void {
 // the launchpad
 
 const launchpad = (rpc: AccountRpc) =>
-  queryOptions({ queryKey: ["launchpad"], queryFn: () => openLaunchpad(rpc, PAD, CORE), staleTime: 600_000, refetchInterval: 600_000 });
+  queryOptions({
+    queryKey: ["launchpad"],
+    enabled: IS_OPEN,
+    queryFn: () => openLaunchpad(rpc, PAD, CORE),
+    staleTime: 600_000,
+    refetchInterval: 600_000,
+  });
 
 const placesOf = async (client: QueryClient, rpc: AccountRpc): Promise<Addresses> => (await client.ensureQueryData(launchpad(rpc))).at;
 
@@ -61,8 +67,8 @@ export function useCoins() {
   const client = useQueryClient();
   return useQuery({
     queryKey: ["coins"],
-    queryFn: async () => listCoins(connection, await placesOf(client, connection), latest),
-    refetchInterval: 8_000,
+    queryFn: async () => (IS_OPEN ? listCoins(connection, await placesOf(client, connection), latest) : []),
+    refetchInterval: IS_OPEN && 8_000,
   });
 }
 
@@ -227,7 +233,7 @@ export function useTrader() {
   const user = useWallet().publicKey;
   return useQuery({
     queryKey: ["trader", user?.toBase58() ?? ""],
-    enabled: user !== null,
+    enabled: IS_OPEN && user !== null,
     queryFn: async () => readTrader(connection, await placesOf(client, connection), user!, latest),
     refetchInterval: 4_000,
   });

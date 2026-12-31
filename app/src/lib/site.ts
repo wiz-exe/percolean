@@ -1,6 +1,7 @@
 /// Who this site says it is. Every page title, link preview and wallet prompt reads the name from here.
 export const SITE_NAME = "percolean";
 export const SITE_TAGLINE = "Launch a coin. Long it or short it from the first minute.";
+export const SOURCE = "https://github.com/wiz-exe/percolean";
 
 /// The origin of absolute links: the domain, else the production address that Vercel gives, else this computer.
 export const SITE_URL = (

@@ -3,7 +3,7 @@ import { notFound } from "next/navigation";
 import { Addresses, Connection, NOBODY, PublicKey, readNames } from "percolean-sdk";
 import { cache } from "react";
 import { readable } from "@/lib/launch";
-import { ADDRESSES, RPC_URL } from "@/lib/network";
+import { ADDRESSES, IS_OPEN, RPC_URL } from "@/lib/network";
 import { Coin } from "@/screens/Coin";
 
 interface Props {
@@ -33,7 +33,7 @@ const nameOf = cache(async (key: PublicKey) => {
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const key = keyOf((await params).mint);
-  const found = key && (await nameOf(key));
+  const found = IS_OPEN && key && (await nameOf(key));
   if (!found) return { title: "Coin" };
   const title = `${readable(found.name)} (${readable(found.symbol)})`;
   return { title, description: `Buy it, long it or short it.`, openGraph: { title } };
@@ -41,6 +41,6 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function Page({ params }: Props) {
   const { mint } = await params;
-  if (!keyOf(mint)) notFound();
+  if (!IS_OPEN || !keyOf(mint)) notFound();
   return <Coin key={mint} mint={mint} />;
 }

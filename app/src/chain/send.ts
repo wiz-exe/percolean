@@ -35,7 +35,7 @@ export function useSend() {
           show({ step: "failed", message: explain(action.error) });
           return false;
         }
-        const table = (ADDRESSES as { table?: string }).table;
+        const { table } = ADDRESSES;
         tables ??= table ? connection.getAddressLookupTable(new PublicKey(table)).then(({ value }) => (value ? [value] : [])) : Promise.resolve([]);
         const result = await send(connection, action.instructions, {
           payer: publicKey,
