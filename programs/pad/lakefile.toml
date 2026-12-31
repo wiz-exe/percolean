@@ -1,0 +1,22 @@
+name = "percolean-pad"
+version = "0.1.0"
+defaultTargets = ["Pad"]
+
+# The compiler from Lean to sBPF, at the revision that Percolator uses: https://github.com/aeyakovenko/lean-svm (Apache-2.0)
+[[require]]
+name = "lean-svm"
+git = "https://github.com/aeyakovenko/lean-svm.git"
+rev = "8393f43f591e5caf7a0b4e68725d0d231bc7bc44"
+
+# Three files of the Lean Solana Kit v0.2.0, which itself needs an older lean-svm: https://leanclient.app/docs (Apache-2.0)
+[[lean_lib]]
+name = "Kit"
+globs = ["Kit.+"]
+
+[[lean_lib]]
+name = "Pad"
+globs = ["Pad.+"]
+
+[[lean_lib]]
+name = "Proofs"
+globs = ["Proofs.+"]

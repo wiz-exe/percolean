@@ -1,0 +1,10 @@
+{
+  "name": "local",
+  "rpc": "http://127.0.0.1:8899",
+  "pad": "9jqoQNpzc8Ci3L1pZJyvN6Dfb5LCkj33AXxz4o3mjd28",
+  "core": "3DUt5U4MnZufez2yBaUrRQVn948neuUHUHsHL2xX5YjD",
+  "admin": "GotUJfx92etszUjZ7mcUCtBurdtRVFniR265NSsu4ZhW",
+  "usdc": "E3a8Etbv4ChUvkkvhmoW2TnQGyxkWJ7swk61uegaxZ1E",
+  "table": "HYNVSy62PGFnx1jgT8moZ4ysyBpBQh7uYVHuZgdvt8wm",
+  "note": "Test keys: the seed of each is sha256('percolean local <name>'). Never use them on a public network."
+}

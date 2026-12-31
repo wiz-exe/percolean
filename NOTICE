@@ -1,0 +1,21 @@
+percolean
+Copyright 2026 the percolean authors
+
+This product contains or is built with:
+
+percolator-lean, https://github.com/aeyakovenko/percolator-lean (Apache License 2.0)
+  The risk engine. `programs/core` compiles it at revision 180dce3ece8ade85313d5607bf4f3f2172688afe with three rows
+  of its dispatch table changed. `PercoleanCore.lean` names the changes, and contains two handlers derived from it.
+
+percolator-cli, https://github.com/aeyakovenko/percolator-cli (Apache License 2.0)
+  `sdk/src/wire.ts`, `core.ts` and `transaction.ts` take their shape from its client, at revision
+  fb85eb9990487c124e29ed929b7ef1b0d82e956d.
+
+lean-svm, https://github.com/aeyakovenko/lean-svm (Apache License 2.0)
+  The compiler from Lean 4 to sBPF, at revision 8393f43f591e5caf7a0b4e68725d0d231bc7bc44.
+
+Lean Solana Kit, https://github.com/Lean-Client/lean-solana-kit (Apache License 2.0)
+  Copyright 2026 MidTermDev and contributors. `programs/pad/Kit` has three of its files from v0.2.0. The head of each
+  file says what was changed.
+
+The text of the Apache License 2.0 is in `LICENSES/Apache-2.0.txt`.

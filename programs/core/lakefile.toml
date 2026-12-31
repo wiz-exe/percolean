@@ -1,0 +1,12 @@
+name = "percolean-core"
+version = "0.1.0"
+defaultTargets = ["PercoleanCore"]
+
+# Percolator, the risk engine: https://github.com/aeyakovenko/percolator-lean (Apache-2.0)
+[[require]]
+name = "percolator-lean"
+git = "https://github.com/aeyakovenko/percolator-lean.git"
+rev = "180dce3ece8ade85313d5607bf4f3f2172688afe"
+
+[[lean_lib]]
+name = "PercoleanCore"
