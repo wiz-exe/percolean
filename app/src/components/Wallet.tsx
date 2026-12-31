@@ -7,14 +7,13 @@ import { ConnectionProvider, useWallet, WalletProvider as AdapterProvider } from
 import { useWalletModal, WalletModalProvider } from "@solana/wallet-adapter-react-ui";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { shortAddress } from "@/lib/format";
-import { explorerAddress, NETWORK, RPC_URL } from "@/lib/network";
+import { explorerAddress, NETWORK } from "@/lib/network";
+import { ask, RPC_URL } from "@/lib/rpc";
 import { TestWallet } from "@/lib/testWallet";
 import { BUTTON } from "./ui";
 
 const Problem = createContext<{ problem?: string; clear: () => void }>({ clear: () => undefined });
-/// web3.js waits for ever if a node does not answer.
-const patient: typeof fetch = (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(20_000) });
-const CONFIG = { commitment: "confirmed", fetch: patient } as const;
+const CONFIG = { commitment: "confirmed", fetch: ask } as const;
 const EXTRA: Adapter[] = NETWORK === "local" ? [new TestWallet()] : [];
 
 function sentence(error: WalletError, adapter?: Adapter): string {

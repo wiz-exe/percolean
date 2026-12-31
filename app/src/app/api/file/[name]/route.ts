@@ -1,6 +1,6 @@
 import { stored } from "@/lib/server/store";
 
-/// Files that this site keeps itself (a chain without real money). The name is the content's hash, so it never changes.
+/// The files that this site keeps itself. The name is the hash of the content, so everybody can check that it never changed.
 export const runtime = "nodejs";
 
 export async function GET(_: Request, { params }: { params: Promise<{ name: string }> }): Promise<Response> {

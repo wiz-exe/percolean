@@ -15,7 +15,8 @@ import {
   w,
   ws,
 } from "percolean-sdk";
-import { ADDRESSES, NETWORK, RPC_URL } from "@/lib/network";
+import { ADDRESSES, NETWORK } from "@/lib/network";
+import { NODE } from "@/lib/server/node";
 
 /// Test money for one wallet: 5 SOL and 1,000 dollars of the local chain. On any other network this address does not exist.
 
@@ -47,7 +48,7 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ message: "That is not an address." }, { status: 400 });
   }
   try {
-    const rpc = new Connection(RPC_URL, "confirmed");
+    const rpc = new Connection(NODE, "confirmed");
     const { at } = await openLaunchpad(rpc, new PublicKey(ADDRESSES.pad), new PublicKey(ADDRESSES.core));
     const bank = localKey("usdc");
     await Promise.all([airdrop(rpc, user), airdrop(rpc, bank.publicKey)]);

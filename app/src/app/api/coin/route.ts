@@ -1,12 +1,17 @@
 import { checkText, documentOf, EMPTY, PICTURE_BYTES, type CoinText } from "@/lib/launch";
+import { limit, visitorOf } from "@/lib/server/limit";
 import { checkPicture } from "@/lib/server/picture";
-import { canStore, mayStore, store } from "@/lib/server/store";
+import { canStore, store } from "@/lib/server/store";
+import { IS_MAINNET } from "@/lib/network";
+import { SITE_URL } from "@/lib/site";
 
 /// Keeps the picture and the document of a coin and answers with the document's address, which goes into the coin's Metaplex
 /// account and can never be changed there.
 
 export const runtime = "nodejs";
 export const maxDuration = 45;
+
+const mayStore = limit(10, 10 * 60_000);
 
 const refuse = (status: number, message: string) => Response.json({ message }, { status, headers: { "cache-control": "no-store" } });
 
@@ -31,10 +36,10 @@ export async function POST(request: Request): Promise<Response> {
   const kind = checkPicture(picture);
   if (typeof kind !== "object") return refuse(415, kind);
 
-  const who = (request.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown";
-  if (!mayStore(who)) return refuse(429, "Too many launches from here. Wait ten minutes.");
+  if (!mayStore(visitorOf(request))) return refuse(429, "Too many launches from here. Wait ten minutes.");
 
-  const site = new URL(request.url).origin;
+  // the address is for ever, so it is not the one of a preview
+  const site = IS_MAINNET ? SITE_URL : new URL(request.url).origin;
   try {
     const image = await store(picture, kind.type, site);
     const text = new TextEncoder().encode(JSON.stringify(documentOf(checked.text, image, site)));

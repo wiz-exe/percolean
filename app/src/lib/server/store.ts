@@ -1,6 +1,7 @@
-/// Where the picture and the document of a new coin are kept. With PINATA_JWT: on IPFS, under an address that is the content's
-/// hash, so nobody can change it later. Without it, and only on a chain without real money: in the folder `.data` of this site.
-/// Only the server runs this. The key never reaches a browser, and Pinata's answers are not repeated to it.
+/// Where the picture and the document of a new coin are kept, always under a name that is the hash of the content, so everybody can check that
+/// nobody changed it later. With PINATA_JWT on IPFS. Else with this site: in the Blob store that is connected to it on Vercel, and on a chain without
+/// real money in the folder `.data`. Only the server runs this. No key and no answer of these services reaches a browser.
+import { BlobNotFoundError, head, put } from "@vercel/blob";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,23 +17,41 @@ const ENDINGS = {
 } as const;
 export type Kept = keyof typeof ENDINGS;
 
-export const canStore = (): boolean => !!process.env.PINATA_JWT || !IS_MAINNET;
+/// Vercel writes one of the two when a store is connected.
+const hasBlobs = (): boolean => !!(process.env.BLOB_STORE_ID || process.env.BLOB_READ_WRITE_TOKEN);
+export const canStore = (): boolean => !!process.env.PINATA_JWT || hasBlobs() || !IS_MAINNET;
 
 /// The address of the stored file. `site` is the origin for files that this site keeps itself.
 export async function store(bytes: Uint8Array, type: Kept, site: string): Promise<string> {
   if (process.env.PINATA_JWT) return `ipfs://${await pin(bytes, type, process.env.PINATA_JWT)}`;
-  if (IS_MAINNET) throw new Error("no storage");
   const name = `${createHash("sha256").update(bytes).digest("hex")}.${ENDINGS[type]}`;
-  await mkdir(FOLDER, { recursive: true });
-  await writeFile(join(FOLDER, name), bytes);
+  if (hasBlobs()) {
+    // the same name has the same content
+    await put(name, Buffer.from(bytes), { access: "public", contentType: type, allowOverwrite: true, abortSignal: AbortSignal.timeout(20_000) });
+  } else {
+    if (IS_MAINNET) throw new Error("no storage");
+    await mkdir(FOLDER, { recursive: true });
+    await writeFile(join(FOLDER, name), bytes);
+  }
   return `${site}/api/file/${name}`;
 }
 
-/// A file that `store` kept in the folder.
+/// A file that `store` kept with this site.
 export async function stored(name: string): Promise<{ bytes: Uint8Array<ArrayBuffer>; type: Kept } | undefined> {
   const ending = /^[0-9a-f]{64}\.(png|jpg|gif|webp|json)$/.exec(name)?.[1];
   const type = (Object.keys(ENDINGS) as Kept[]).find((t) => ENDINGS[t] === ending);
   if (!type) return undefined;
+  if (hasBlobs()) {
+    try {
+      const { url } = await head(name, { abortSignal: AbortSignal.timeout(10_000) });
+      const answer = await fetch(url, { signal: AbortSignal.timeout(15_000) });
+      if (!answer.ok) throw new Error(`the store answered ${answer.status}`);
+      return { bytes: new Uint8Array(await answer.arrayBuffer()), type };
+    } catch (problem) {
+      if (problem instanceof BlobNotFoundError) return undefined;
+      throw problem;
+    }
+  }
   try {
     return { bytes: new Uint8Array(await readFile(join(FOLDER, name))), type };
   } catch {
@@ -56,17 +75,3 @@ async function pin(bytes: Uint8Array, type: Kept, key: string): Promise<string> 
   return cid;
 }
 
-// a brake for one noisy visitor, kept in memory
-
-const WINDOW = 10 * 60_000;
-const VISITS = 10;
-const visits = new Map<string, number[]>();
-
-/// False if this visitor has stored too much in the last ten minutes.
-export function mayStore(who: string, now = Date.now()): boolean {
-  const recent = (visits.get(who) ?? []).filter((t) => now - t < WINDOW);
-  if (recent.length >= VISITS) return false;
-  if (visits.size > 5_000) visits.clear();
-  visits.set(who, [...recent, now]);
-  return true;
-}

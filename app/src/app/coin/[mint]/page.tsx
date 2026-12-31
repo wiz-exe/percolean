@@ -3,7 +3,8 @@ import { notFound } from "next/navigation";
 import { Addresses, Connection, NOBODY, PublicKey, readNames } from "percolean-sdk";
 import { cache } from "react";
 import { readable } from "@/lib/launch";
-import { ADDRESSES, IS_OPEN, RPC_URL } from "@/lib/network";
+import { ADDRESSES, IS_OPEN } from "@/lib/network";
+import { NODE } from "@/lib/server/node";
 import { Coin } from "@/screens/Coin";
 
 interface Props {
@@ -22,7 +23,7 @@ function keyOf(text: string): PublicKey | undefined {
 /// The name for the title and for link previews. The page itself does not wait for it.
 const nameOf = cache(async (key: PublicKey) => {
   const patient: typeof fetch = (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(3_000) });
-  const rpc = new Connection(RPC_URL, { commitment: "confirmed", fetch: patient, disableRetryOnRateLimit: true });
+  const rpc = new Connection(NODE, { commitment: "confirmed", fetch: patient, disableRetryOnRateLimit: true });
   try {
     const at = new Addresses(new PublicKey(ADDRESSES.pad), new PublicKey(ADDRESSES.core), NOBODY);
     return (await readNames(rpc, at, [key]))[0];

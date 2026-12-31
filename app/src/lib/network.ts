@@ -17,15 +17,12 @@ export const IS_MAINNET = NETWORK === "mainnet";
 /// there, but nothing is read from the chain and nothing can be sent.
 export const IS_OPEN = ADDRESSES.table !== "";
 
-/// The address of the RPC node. It is part of the page, so a secret key does not belong in it.
-export const RPC_URL = (process.env.NEXT_PUBLIC_RPC_URL || ADDRESSES.rpc).replace(/\/+$/, "");
-
 export const NOT_OPEN = "Not on mainnet yet";
 /// What the strip under the header says. Empty on mainnet.
 export const NETWORK_NOTE = !IS_OPEN ? `${NOT_OPEN}.` : IS_MAINNET ? "" : "Local chain. Coins and dollars here are not real.";
 
 const EXPLORER = "https://explorer.solana.com";
-const cluster = IS_MAINNET ? "" : `?cluster=custom&customUrl=${encodeURIComponent(RPC_URL)}`;
+const cluster = IS_MAINNET ? "" : `?cluster=custom&customUrl=${encodeURIComponent(ADDRESSES.rpc)}`;
 
 export const explorerTransaction = (signature: string): string => `${EXPLORER}/tx/${signature}${cluster}`;
 export const explorerAddress = (address: string): string => `${EXPLORER}/address/${address}${cluster}`;

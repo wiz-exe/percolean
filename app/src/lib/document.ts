@@ -1,5 +1,4 @@
 import { DESCRIPTION_LETTERS, type Links, linkOf, readable } from "./launch.ts";
-import { IS_MAINNET } from "./network.ts";
 
 /// The document behind a coin's Metaplex account and the picture that it names. Anybody can write anything there, so everything
 /// is checked again before it is shown.
@@ -21,7 +20,7 @@ export function placeOf(uri: string): string | undefined {
   const hash = ON_IPFS.exec(uri)?.[1];
   if (hash) return GATEWAY + hash;
   const name = OWN.exec(uri)?.[1];
-  return name && !IS_MAINNET ? `/api/file/${name}` : undefined;
+  return name && `/api/file/${name}`;
 }
 
 export function documentFrom(json: unknown): Document {
