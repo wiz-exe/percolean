@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Starts our own solana-test-validator in WSL. Both programs and Metaplex Token Metadata are there from the first block.
+#
+#   wsl -d Ubuntu -u root bash scripts/local/up        goes on with the chain that is there, or begins one
+#   wsl -d Ubuntu -u root bash scripts/local/up new    deletes that chain and begins a new one with the programs in build/
+#
+# networks/local.json says at which port. The 60 ports after it belong to the chain as well. The first of them is the websocket.
+set -euo pipefail
+export PATH="/root/.local/share/solana/install/active_release/bin:$PATH"
+cd "$(dirname "$0")/../.."
+home=/root/percolean ledger=/root/percolean/ledger pidfile=/root/percolean/validator.pid
+metaplex=metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s
+
+of() { sed -n "s/^ *\"$1\": \"\([^\"]*\)\".*/\1/p" networks/local.json; }
+stop() { echo "$*" >&2; exit 1; }
+# After a restart of the computer the number can belong to another process.
+running() { [ -f "$pidfile" ] && ps -o args= -p "$(cat "$pidfile")" | grep -q -- "--ledger $ledger "; }
+
+[ "$(uname -s)" = Linux ] || stop "Run this in WSL: wsl -d Ubuntu -u root bash scripts/local/up"
+rpc="$(of rpc)"
+port="${rpc##*:}"
+last=$((port + 60))
+
+if running; then
+  [ "${1:-}" != new ] || stop "The chain is running, pid $(cat "$pidfile"). Stop it first: scripts/local/down"
+else
+  taken="$(ss -Hltnu | awk -v from="$port" -v to="$last" '{ sub(/.*:/, "", $5); if ($5 + 0 >= from && $5 + 0 <= to) print $5 }' |
+    sort -u)"
+  [ -z "$taken" ] || stop "Another program uses these ports:" $taken
+  # Nobody can upgrade this program, so its bytes are always the same. The empty config keeps the tool out of ~/.config/solana.
+  [ -f build/metaplex.so ] ||
+    solana --config /dev/null program dump --url https://api.mainnet-beta.solana.com "$metaplex" build/metaplex.so
+  sha256sum --check --status <<< "31f0a627dba051a938de650464e55cc5397a4be0fd496929c1f9cf02fe5e9011  build/metaplex.so" ||
+    stop "build/metaplex.so is not the program of mainnet. Delete it, and it is read again."
+  [ "${1:-}" != new ] || rm -rf /root/percolean/ledger
+  mkdir -p "$home"
+  [ -d "$ledger" ] || sha256sum build/percolean_core.so build/percolean_pad.so > "$home/programs.sha256"
+fi
+sha256sum --check --status "$home/programs.sha256" ||
+  stop "build/ has other programs than this chain. A new chain takes them: scripts/local/down, then scripts/local/up new"
+
+if ! running; then
+  # A chain that is there already ignores the options after the ports. Slots are about as short as on mainnet, and the admin has
+  # all SOL. Without --mint the validator would look for the key of whoever uses this computer. The size of the ledger is that of
+  # about five hours, 25 GB. If the computer runs out of memory, choom lets this process go first and not a database of somebody
+  # else.
+  RUST_LOG=warn setsid nohup choom -n 1000 -- \
+    solana-test-validator --config /dev/null --ledger "$ledger" --quiet --limit-ledger-size 20000000 \
+    --rpc-port "$port" --faucet-port $((port + 2)) --gossip-port $((port + 3)) --dynamic-port-range "$((port + 10))-$last" \
+    --ticks-per-slot 32 --mint "$(of admin)" \
+    --upgradeable-program "$(of core)" build/percolean_core.so none \
+    --upgradeable-program "$(of pad)" build/percolean_pad.so none \
+    --upgradeable-program "$metaplex" build/metaplex.so none \
+    > "$home/validator.log" 2>&1 < /dev/null &
+  echo $! > "$pidfile"
+fi
+
+# Some seconds before it is ready the validator answers already, with the state of an older block. It is ready when blocks follow.
+slot() {
+  curl -s -m 2 "$rpc" -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"getSlot","params":[{"commitment":"confirmed"}]}' |
+    sed -n 's/.*"result":\([0-9]*\).*/\1/p'
+}
+first=
+for _ in $(seq 100); do
+  kill -0 "$(cat "$pidfile")" 2> /dev/null || stop "The validator stopped." "$(tail -n 20 "$home/validator.log")"
+  now="$(slot || true)"
+  first="${first:-$now}"
+  if [ "${now:-0}" -gt "${first:-0}" ]; then
+    echo "The chain runs at $rpc, websocket on port $((port + 1)), pid $(cat "$pidfile"), ledger in $ledger"
+    exit 0
+  fi
+  sleep 0.5
+done
+stop "The validator runs but is not ready yet, pid $(cat "$pidfile"). Run this again, or look into $ledger/validator.log"
