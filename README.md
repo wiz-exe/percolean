@@ -72,7 +72,8 @@ small coin against the leveraged positions of others. What that costs, and what 
 ## Build and test
 
 Node 22.18 or later, Python 3.12 or later and, for the programs, Linux or WSL with [elan](https://github.com/leanprover/elan) and 6 GB of
-free memory. The launchpad takes up to 12 minutes, the core up to 35.
+free memory. The launchpad takes up to 12 minutes, the core up to 35. The first time each of the two also builds the compiler, which takes
+about half an hour more.
 
 ```
 bash scripts/build.sh pad
@@ -97,6 +98,23 @@ On Windows the folder is `.venv/Scripts` and not `.venv/bin`.
 
 [docs/LOCAL.md](docs/LOCAL.md) starts a chain on your own computer with both programs, play money and test wallets, and the site on top of
 it.
+
+## Check what is on mainnet
+
+[solana-verify](https://github.com/solana-foundation/solana-verifiable-build) builds a program from this repository in a container and
+compares it with the one on the chain. That needs Docker, 8 GB of memory and about an hour:
+
+```
+solana-verify verify-from-repo --url https://api.mainnet-beta.solana.com --library-name percolean_pad \
+  --program-id 2wBEJAecXgSCBqLFW5P7DtSf5GD4AxYnESshM989CwJp https://github.com/wiz-exe/percolean
+```
+
+For the core it is `percolean_core` and `JCVmLZvLoTypuRBTSfafJ9Cckxp4HLmhh173Yun1eXGf`. At the end it asks whether to write something on the
+chain, and the answer is `n`. It leaves out the zeros at the end of a program, so its sums are not those of
+[networks/mainnet.json](networks/mainnet.json).
+
+All that it can run is `cargo build-sbf`. So the two crates here are empty, and cargo calls [scripts/lean-ld](scripts/lean-ld) as their
+linker, which builds the Lean sources with `scripts/build.sh`.
 
 ## Thanks
 
