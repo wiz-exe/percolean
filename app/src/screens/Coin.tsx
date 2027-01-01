@@ -185,8 +185,8 @@ function Panel({ seat: { state, raydium, desk }, name, leverage, apart, onBegin 
     onBegin();
     const first = lines[0]?.value;
     const done = {
-      buy: `Bought ${first}.`,
-      sell: `Sold ${compactCoins(order.amount)} ${symbol} for ${first}.`,
+      buy: `Bought about ${first}.`,
+      sell: `Sold ${compactCoins(order.amount)} ${symbol} for about ${first}.`,
       long: `Long ${first} is open.`,
       short: `Short ${first} is open.`,
     }[order.action];

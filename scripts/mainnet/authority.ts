@@ -7,12 +7,12 @@
  *   node scripts/mainnet/authority.ts nobody
  */
 import { PublicKey } from "../../sdk/src/index.ts";
-import { checkWallet, connect, readKey, readNetwork, sendAs } from "./common.ts";
+import { addressOf, checkWallet, connect, readKey, readNetwork, sendAs } from "./common.ts";
 import { readProgram, setAuthority } from "./loader.ts";
 
 const word = process.argv[2];
 if (!word) throw new Error("usage: node scripts/mainnet/authority.ts <wallet>, or nobody in its place");
-const next = word === "nobody" ? null : new PublicKey(word);
+const next = word === "nobody" ? null : addressOf(word);
 const [rpc, network, deployer] = [connect(), readNetwork(), readKey("deployer")];
 if (next) {
   await checkWallet(rpc, next, "belongs to a program and can never sign. Of a multisig, take the address of the vault that holds its SOL.");

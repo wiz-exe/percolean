@@ -152,6 +152,7 @@ function buy(desk: Table, order: Order): Answer {
     route: routeOf(pool, q.venue),
     note: notes.filter(Boolean).join(" ") || undefined,
     offer,
+    pays: q.last && q.pays < order.amount ? q.pays : undefined,
     blocked: q.pays > desk.lamports ? "Not enough SOL" : undefined,
     plan: { kind: "buy", budget: order.amount, slippageBps: BigInt(order.slippage), last: q.last },
   };

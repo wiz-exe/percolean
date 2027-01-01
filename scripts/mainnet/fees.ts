@@ -7,7 +7,7 @@
  *   MAINNET_RPC   a node to use instead of the public one
  */
 import { LAMPORTS, PublicKey, actions, listCoins, openLaunchpad, readNames, readRaydium } from "../../sdk/src/index.ts";
-import { connect, readKey, readNetwork, sendAs, sol } from "./common.ts";
+import { connect, hide, readKey, readNetwork, sendAs, sol } from "./common.ts";
 
 const least = BigInt(Math.round(Number(process.argv[2] ?? 0.01) * Number(LAMPORTS)));
 
@@ -28,7 +28,7 @@ for (const [i, state] of coins.entries()) {
     sum += claim.amount;
     console.log(`${name}: ${sol(claim.amount)}`);
   } catch (problem) {
-    console.log(`${name}: ${problem instanceof Error ? problem.message.split("\n")[0] : problem}`);
+    console.log(`${name}: ${hide(problem instanceof Error ? problem.message.split("\n")[0]! : String(problem))}`);
   }
 }
 console.log(`${sol(sum)} went to ${config.treasury}`);

@@ -120,6 +120,8 @@ every stage. They follow the coin's own pool, so the value, the chart and the li
 Right: the panel with `Buy` `Sell` `Long` `Short`.
 
 - **Buy**: SOL, with `0.1 0.5 1 Max`. `Max` leaves 0.01 SOL in the wallet for the network. Lines: you get, price impact, fee.
+  For the last coins of the curve a sentence says what they cost. If somebody else takes them first, that stays in the field, and not the
+  larger amount that was typed in.
 - **Sell**: coins, with `25% 50% 100%`. The same lines.
 - While longs are open a large sale also pays the vault, and while shorts are open a large buy leaves some of its coins there. Both have a
   line of their own, `Paid to the vault` and `Left with the vault`, and a small button fills in the largest amount without it. While the
@@ -159,7 +161,8 @@ One line beside the title, only with two positions or more: "All positions share
 - Busy: the button shows the step, such as `Waiting for the wallet` or `Confirming`, the input stays.
 - Done: one line with the result and a link to the explorer. The numbers move on their own.
 - Sent, and then no answer: the sentence says that the transaction can still go through, with the link to the explorer. It never says `Try
-  again` once something was sent and can still land. If that was a launch, the next click looks first and opens the coin if it is there.
+  again` once something was sent and can still land. The next click looks first: if it
+  went through after all, nothing is sent again, and a launch opens its coin.
 - No answer before anything was sent: "Could not reach the network. Try again.", whatever the browser, the server or the node calls it.
 - More than one transaction: only with positions in many coins, if several had no price for days. The wallet signs each of them.
 - Wrong or missing data: "Could not read the chain." with `Try again`. Old numbers stay visible. The chart and the list of trades can fail

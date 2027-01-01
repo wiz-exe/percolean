@@ -2,16 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import {
-  type AddressLookupTableAccount,
-  Connection,
-  Keypair,
-  type PublicKey,
-  SYSTEM_PROGRAM,
-  type Sent,
-  type TransactionInstruction,
-  send,
-} from "../../sdk/src/index.ts";
+import { Connection, Keypair, PublicKey, SYSTEM_PROGRAM, type TransactionInstruction, caughtUp, send } from "../../sdk/src/index.ts";
 
 // Node on Windows crashes if it ends at once while connections are open. After this it ends by itself.
 process.on("uncaughtException", (problem) => {
@@ -34,7 +25,8 @@ export function readKey(name: KeyName): Keypair {
     return Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(keyFile(name), "utf8"))));
   } catch {
     // the message of JSON.parse shows a part of the file
-    throw new Error(`${keyFile(name)} cannot be read, or is no key file. Make the keys first: node scripts/mainnet/keys.ts <wallet>`);
+    const why = `${keyFile(name)} cannot be read, or is no key file. If the keys are in another folder, PERCOLEAN_KEYS has to name it.`;
+    throw new Error(`${why} If there are none yet, this makes them: node scripts/mainnet/keys.ts <wallet>`);
   }
 }
 
@@ -50,23 +42,65 @@ export type Network = {
   table: string;
   sha256: { pad: string; core: string };
 };
-export const readNetwork = () => JSON.parse(readFileSync(NETWORK_FILE, "utf8")) as Network;
+export function readNetwork(): Network {
+  try {
+    return JSON.parse(readFileSync(NETWORK_FILE, "utf8"));
+  } catch (problem) {
+    throw new Error(`networks/mainnet.json cannot be read: ${(problem as Error).message}`);
+  }
+}
 export const writeNetwork = (network: Network) => writeFileSync(NETWORK_FILE, `${JSON.stringify(network, null, 2)}\n`);
+
+export const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+/** For a minute. All that is asked here can be asked twice, and the same transaction is executed only once. */
+async function askAgain(url: string, init: RequestInit): Promise<Response> {
+  const end = Date.now() + 60_000;
+  for (;;) {
+    const answer = await fetch(url, { ...init, signal: AbortSignal.timeout(20_000) }).catch(() => null);
+    // small plans allow one transaction in a second
+    const isOften = answer?.status === 429;
+    if (answer && answer.status < 500 && !isOften) return answer;
+    if (Date.now() > end) {
+      const why = isOften ? "The plan of the node is used up." : "The node does not answer.";
+      throw new Error(`${why} Run this again later.`);
+    }
+    await sleep(500 + 1_000 * Math.random());
+  }
+}
 
 export const connect = () =>
   new Connection(MAINNET_RPC ?? readNetwork().rpc, {
     commitment: "confirmed",
-    fetch: (url, init) => fetch(url as string, { ...(init as RequestInit), signal: AbortSignal.timeout(30_000) }),
+    fetch: (url, init) => askAgain(url as string, init as RequestInit),
   });
 
-export const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+/** Behind the address of a node stand many, and some of them are late. What was seen in this slot is there for everything that follows. */
+let since = 0;
+
+/** All of them from the same slot. */
+export async function readAccounts(rpc: Connection, ...keys: PublicKey[]) {
+  const ask = () => rpc.getMultipleAccountsInfoAndContext(keys, { commitment: "confirmed", minContextSlot: since });
+  const { context, value } = await caughtUp(ask);
+  since = context.slot;
+  return value;
+}
+
 export const sol = (lamports: number | bigint) => `${(Number(lamports) / 1e9).toFixed(4)} SOL`;
+
+export function addressOf(text: string): PublicKey {
+  try {
+    return new PublicKey(text);
+  } catch {
+    throw new Error(`${text} is no address. Copy it from the wallet.`);
+  }
+}
 
 /** Throws if this is no wallet. `why` is the rest of the sentence. */
 export async function checkWallet(rpc: Connection, address: PublicKey, why: string): Promise<void> {
-  const account = await rpc.getAccountInfo(address);
+  const [account] = await readAccounts(rpc, address);
   if (!account) {
-    throw new Error(`${address} has never been used on this chain. Send something to it first, so that a typing error cannot happen.`);
+    throw new Error(`${address} has never been used on this chain. Look whether it is right. If it is, send something to it first.`);
   }
   if (!account.owner.equals(SYSTEM_PROGRAM) || account.data.length > 0) throw new Error(`${address} ${why}`);
 }
@@ -79,18 +113,19 @@ export async function sendAs(
   rpc: Connection,
   keys: readonly [Keypair, ...Keypair[]],
   instructions: readonly TransactionInstruction[],
-  tables: readonly AddressLookupTableAccount[] = [],
-): Promise<Sent> {
+): Promise<void> {
   const result = await send(rpc, instructions, {
     payer: keys[0].publicKey,
     priorityFee: PRIORITY,
-    tables,
+    since,
     sign: async (transaction) => {
       transaction.sign([...keys]);
       return transaction;
     },
   });
-  if ("sent" in result) return result.sent;
-  const { sentence, code, logs } = result.failure;
-  throw new Error([`${sentence} (${code})`, ...logs].join("\n"));
+  if ("failure" in result) {
+    const { sentence, code, logs } = result.failure;
+    throw new Error([`${sentence} (${code})`, ...logs].join("\n"));
+  }
+  since = result.sent.slot;
 }

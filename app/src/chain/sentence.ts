@@ -3,6 +3,9 @@ import type { Failure, Step } from "percolean-sdk";
 /// From the first byte that is sent until the network has an answer. A second order in that time could be done twice.
 export const LOST = "The network stopped answering. The transaction can still go through, so look at it before you try again.";
 
+/// The next click looks at it itself, so that nothing is done twice.
+export const AFTER_ALL = "Your last transaction went through after all, so nothing was sent now.";
+
 /// What to say if the programs or the network refused a transaction.
 export const sentenceFor = ({ code, sentence }: Failure): string => (code === "NoAnswer" ? LOST : sentence);
 

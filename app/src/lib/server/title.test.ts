@@ -14,7 +14,8 @@ const text = (value: string, room: number) => {
 };
 /// A Metaplex account, as it comes from the node.
 const named = (mint: PublicKey, name: string, symbol: string) => {
-  const data = Buffer.concat([Buffer.from([4]), me.toBytes(), mint.toBytes(), text(name, 32), text(symbol, 10), text("", 200), Buffer.alloc(300)]);
+  const words = [text(name, 32), text(symbol, 10), text("", 200)];
+  const data = Buffer.concat([Buffer.from([4]), me.toBytes(), mint.toBytes(), ...words, Buffer.alloc(300)]);
   const owner = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
   return { data: [data.toString("base64"), "base64"], owner, lamports: 1, executable: false, rentEpoch: 0 };
 };

@@ -6,11 +6,11 @@
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { Keypair, PublicKey } from "../../sdk/src/index.ts";
-import { KEYS, KEY_NAMES, keyFile, readKey, readNetwork, writeNetwork } from "./common.ts";
+import { KEYS, KEY_NAMES, addressOf, keyFile, readKey, readNetwork, writeNetwork } from "./common.ts";
 
 const wallet = process.argv[2];
 if (!wallet) throw new Error("usage: node scripts/mainnet/keys.ts <the wallet that gets the fees of the protocol>");
-const treasury = new PublicKey(wallet);
+const treasury = addressOf(wallet);
 if (!PublicKey.isOnCurve(treasury.toBytes())) throw new Error(`${wallet} is not the address of a wallet.`);
 
 mkdirSync(KEYS, { recursive: true, mode: 0o700 });

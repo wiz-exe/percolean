@@ -9,18 +9,19 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
+  AddressLookupTableAccount,
   Addresses,
   PublicKey,
   RAYDIUM,
   SOL_MINT,
+  decodeConfig,
   decodeTokenAccount,
   pad,
   raydium,
-  readConfig,
   sharedAddresses,
 } from "../../sdk/src/index.ts";
 import { AMM_CONFIG, RESERVE, TABLES, TERMS, fillReserve, makeTable } from "../terms.ts";
-import { checkWallet, connect, readKey, readNetwork, sendAs, sleep, sol, writeNetwork } from "./common.ts";
+import { checkWallet, connect, readAccounts, readKey, readNetwork, sendAs, sleep, sol, writeNetwork } from "./common.ts";
 import { costOf, deploy, readProgram } from "./loader.ts";
 
 /** Lamports for the accounts of the setup and for Core's reserve, with something to spare. */
@@ -35,7 +36,7 @@ const [deployer, keys] = [readKey("deployer"), { core: readKey("core"), pad: rea
 const me = deployer.publicKey;
 if (me.toBase58() !== network.admin) throw new Error(`The admin of the build is ${network.admin}, but the key of the deployer is ${me}.`);
 
-/** Only the launch program has keys of the network in it. */
+/** Only the launch program has keys of the network in it: those of Core and of the admin. */
 const files = { core: "build/percolean_core.so", pad: "build/mainnet/percolean_pad.so" };
 const programs = (["core", "pad"] as const).map((name) => {
   const bytes = readFileSync(new URL(`../../${files[name]}`, import.meta.url));
@@ -45,13 +46,24 @@ const programs = (["core", "pad"] as const).map((name) => {
   return { name, key: keys[name], bytes };
 });
 
+/** The compiler writes a key as four numbers, and each of them as four bytes, four zero bytes, and four bytes. */
+function hasKey(program: Buffer, address: string): boolean {
+  const key = new PublicKey(address).toBuffer();
+  const numbers = [0, 8, 16, 24].map((n) => Buffer.concat([key.subarray(n, n + 4), Buffer.alloc(4), key.subarray(n + 4, n + 8)]));
+  return numbers.every((number) => program.includes(number));
+}
+for (const name of ["core", "admin"] as const) {
+  if (hasKey(programs[1]!.bytes, network[name])) continue;
+  throw new Error(`${files.pad} was built for another ${name} than ${network[name]}. Build it again: bash scripts/build.sh pad mainnet`);
+}
+
 const rpc = connect();
 const at = new Addresses(new PublicKey(network.pad), new PublicKey(network.core));
 const treasury = new PublicKey(network.treasury);
 
 /** Raydium's record says what a trade in our pools costs, who gets it, and what a new pool costs. Raydium can change it at any time. */
 async function checkRaydium(): Promise<void> {
-  const account = await rpc.getAccountInfo(AMM_CONFIG);
+  const [account] = await readAccounts(rpc, AMM_CONFIG);
   if (!account?.owner.equals(RAYDIUM)) throw new Error(`${AMM_CONFIG} is not a record of Raydium.`);
   const { newPool, isClosed, ...rates } = raydium.decodeAmmConfig(account.data);
   for (const [key, wanted] of Object.entries(RATES)) {
@@ -63,21 +75,26 @@ async function checkRaydium(): Promise<void> {
 }
 
 /** Lamports that somebody has sent to an address make an account too, but it belongs to no program. */
-const belongs = async (key: PublicKey, owner: PublicKey) => (await rpc.getAccountInfo(key))?.owner.equals(owner) ?? false;
+const belongs = async (key: PublicKey, owner: PublicKey) => (await readAccounts(rpc, key))[0]?.owner.equals(owner) ?? false;
 const isSet = async (what: "config" | "table") =>
   what === "config" ? belongs(at.config, at.pad) : network.table !== "" && belongs(new PublicKey(network.table), TABLES);
 
 await checkRaydium();
 if (treasury.equals(me)) throw new Error(`${me} is the deployer. The fees of the protocol need another wallet.`);
 await checkWallet(rpc, treasury, "gets the fees of the protocol and must be a wallet.");
-for (let told = false; ; await sleep(5_000)) {
+for (let told = 0; ; await sleep(5_000)) {
   let needed = 0;
   for (const what of ["config", "table"] as const) if (!(await isSet(what))) needed += FOR[what];
   for (const { key, bytes } of programs) needed += await costOf(rpc, deployer, key.publicKey, bytes);
-  const missing = needed - (await rpc.getBalance(me));
+  const missing = Math.ceil((needed - (await rpc.getBalance(me))) / 1e6) * 1e6;
   if (missing <= 0) break;
-  if (!told) console.log(`Send ${sol(Math.ceil(missing / 1e6) * 1e6)} to ${me}. This waits for it.`);
-  told = true;
+  if (missing !== told) console.log(`Send ${sol(missing)} to ${me}. This waits for it.`);
+  // an upgrade gets it back
+  if (!told && !(await isSet("config"))) {
+    console.log("Nearly all of it pays for the space of the programs on the chain and does not come back. What is left stays there.");
+    console.log(`The fees of the protocol will go to ${treasury}.`);
+  }
+  told = missing;
 }
 
 for (const { name, key, bytes } of programs) {
@@ -88,12 +105,16 @@ for (const { name, key, bytes } of programs) {
 await sleep(2_000);
 
 if (!(await isSet("config"))) {
+  // hours can have passed since the first look
+  await checkRaydium();
   const init = pad.initConfig(at, { admin: me, treasury, ammConfig: AMM_CONFIG, terms: TERMS });
   await sendAs(rpc, [deployer], [init, ...fillReserve(at, me)]);
 }
-const config = await readConfig(rpc, at);
+const [record, reserve] = await readAccounts(rpc, at.config, at.coreVault);
+const config = decodeConfig(record!.data);
 if (!(await isSet("table"))) {
-  const slot = BigInt((await rpc.getSlot("finalized")) - 1);
+  // a slot before it can be one without a block, and then the chain does not take it
+  const slot = BigInt(await rpc.getSlot("finalized"));
   const { table, instructions } = makeTable(at, config, { owner: me, slot, forever: true });
   await sendAs(rpc, [deployer], instructions);
   network.table = table.toBase58();
@@ -106,14 +127,14 @@ for (const [key, value] of Object.entries(wanted)) {
   const there = config[key as keyof typeof wanted];
   if (plain(there) !== plain(value)) throw new Error(`The config has another ${key}: ${plain(there)}`);
 }
-const vault = decodeTokenAccount((await rpc.getAccountInfo(at.coreVault))!.data);
+const vault = decodeTokenAccount(reserve!.data);
 if (vault.amount < RESERVE) throw new Error(`Core's vault has ${sol(vault.amount)}. Its reserve is missing.`);
 for (const { name, key } of programs) {
-  if (!(await readProgram(rpc, key.publicKey))?.authority?.equals(me)) throw new Error(`Somebody else can change ${name}.`);
+  if (!(await readProgram(rpc, key.publicKey))?.authority?.equals(me)) throw new Error(`The deployer cannot change ${name}.`);
 }
-const table = (await rpc.getAddressLookupTable(new PublicKey(network.table))).value;
-const isWhole = plain(table?.state.addresses) === plain(sharedAddresses(at, config));
-if (!isWhole) throw new Error("The lookup table is not complete. Run this again.");
+const [table] = await readAccounts(rpc, new PublicKey(network.table));
+const { addresses } = AddressLookupTableAccount.deserialize(table!.data);
+if (plain(addresses) !== plain(sharedAddresses(at, config))) throw new Error("The lookup table has other addresses.");
 writeNetwork(network);
 
 console.log(`

@@ -73,6 +73,7 @@ export function TradePanel({
 }) {
   const [action, setAction] = useState<Action>(start);
   const [text, setText] = useState("");
+  const [last, setLast] = useState<{ text: string; pays: bigint }>();
   const [chosen, setLeverage] = useState(most);
   const [slippage, setSlippage] = useStored("percolean:slippage", 200);
   const [showSlippage, setShowSlippage] = useState(false);
@@ -85,6 +86,15 @@ export function TradePanel({
     [quote, action, amount, leverage, slippage],
   );
   const offer = answer?.offer;
+  // Who wants the last coins of the curve can type in far more than they cost. If somebody else is faster, all of it would buy something
+  // else, and a second click is quick.
+  const pays = answer?.pays;
+  if (pays === undefined && last) {
+    setLast(undefined);
+    if (last.text === text && action === "buy") setText(plainSol(last.pays));
+  } else if (pays !== undefined && (last?.text !== text || last.pays !== pays)) {
+    setLast({ text, pays });
+  }
   const limit = connected ? max(action, leverage) : undefined;
   const busy = isBusy(sending);
   const up = action === "buy" || action === "long";

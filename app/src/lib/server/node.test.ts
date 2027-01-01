@@ -174,7 +174,7 @@ test("a full list of visitors forgets the first one and not all of them", () => 
 });
 
 test("a visitor is one address, or one network of IPv6", () => {
-  const from = (addresses?: string) => visitorOf(new Request("https://percolean.test", { headers: addresses ? { "x-forwarded-for": addresses } : {} }));
+  const from = (addresses?: string) => visitorOf({ headers: new Headers(addresses ? { "x-forwarded-for": addresses } : {}) });
   for (const [addresses, visitor] of [
     [undefined, "unknown"],
     ["203.0.113.7", "203.0.113.7"],

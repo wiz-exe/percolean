@@ -119,6 +119,8 @@ export interface Receipt {
   note?: string;
   /// Another amount that serves the user better. A button under the note puts it into the field.
   offer?: { label: string; amount: bigint };
+  /// What the last coins of the curve cost, if more was typed in for them.
+  pays?: bigint;
   /// Why this cannot be sent. It stands on the button.
   blocked?: string;
 }

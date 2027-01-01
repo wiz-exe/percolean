@@ -20,7 +20,8 @@ node scripts/mainnet/keys.ts <the wallet that gets the fees of the protocol>
 
 It makes four keys in `percolean-keys` in your home folder. `PERCOLEAN_KEYS` names another folder. The addresses of the two programs, of the
 deployer as `admin` and of the wallet for the fees as `treasury` go into `networks/mainnet.json`. The fees arrive in this wallet as plain
-SOL. It has to be another one than the deployer. Step 3 refuses a wallet that was never used, so send something to a new one first.
+SOL. Take a wallet of your own and not an address at an exchange. Step 3 refuses the deployer itself and a wallet that was never used, so
+send something to a new one first.
 
 | Key | What it can do |
 |---|---|
@@ -30,20 +31,22 @@ SOL. It has to be another one than the deployer. Step 3 refuses a wallet that wa
 
 - Copy the folder to a place that is not connected to anything. Nobody can restore a key.
 - Do not show the addresses of the programs to anybody before step 3, and do not push `networks/mainnet.json`. Whoever sends SOL to one of
-  them stops the deployment, and then new keys and a new build are needed.
+  them stops the deployment. Then take the key file of that program out of the folder and do this step again. A new `core` also needs a new
+  build of the launch program (step 2), a new `pad` does not. What is paid already stays with the deployer.
 
 ## 2. Build and test
 
-The addresses of Core and of the admin are fixed in the launch program, so mainnet has a build of its own. In WSL or on Linux:
+The addresses of Core and of the admin are fixed in the launch program, so mainnet has a build of its own, and new keys need a new one. On
+Windows in PowerShell, and on Linux without the first five words:
 
 ```
-bash scripts/build.sh core
-bash scripts/build.sh pad mainnet
-sha256sum build/percolean_core.so build/mainnet/percolean_pad.so
+wsl -d Ubuntu -u root bash scripts/build.sh core
+wsl -d Ubuntu -u root bash scripts/build.sh pad mainnet
+wsl -d Ubuntu -u root sha256sum build/percolean_core.so build/mainnet/percolean_pad.so
 ```
 
 Both builds give the same bytes every time and on every computer. Build them a second time and compare. Then write the two sums into
-`sha256` of `networks/mainnet.json`. The deployment refuses any other file.
+`sha256` of `networks/mainnet.json`. The deployment refuses any other file, and a build for other keys.
 
 With `PERCOLEAN_NETWORK=mainnet` the tests of the programs, which [README.md](../README.md) sets up, run on exactly these files:
 
@@ -63,12 +66,14 @@ mainnet into `build/raydium`.
 node scripts/mainnet/deploy.ts
 ```
 
-Every coin goes to Raydium with the same record of fees. The script reads it first and stops if it is not as the terms expect it: 0.03% for
-the pool, 0.97% for the coin of which Raydium keeps 5%, new pools are allowed, and one costs at most 0.2 SOL.
+Every coin goes to Raydium with the same record of fees. The script reads it first, and again before it writes the config. It stops if the
+record is not as the terms expect it: 0.03% for the pool, 0.97% for the coin of which Raydium keeps 5%, new pools are allowed, and one costs
+at most 0.2 SOL.
 
 Then it says how much SOL to send to which address and waits for it. It deploys Core and the launch program, makes the config, pays a
-reserve of 0.01 SOL into Core's vault, makes the lookup table, and reads everything back. If it stops, start it again. It goes on where it
-was, and what is on the chain already is not paid twice.
+reserve of 0.01 SOL into Core's vault, makes the lookup table, and reads everything back. That takes two minutes with a good node, and six
+with one that allows one transaction in a second. If it stops or the window is closed, start it again. It goes on where it was, and what is
+on the chain already is not paid twice.
 
 | What | SOL |
 |---|---|
@@ -78,10 +83,15 @@ was, and what is on the chain already is not paid twice.
 | fees of about 310 transactions | 0.002 |
 | what it asks for beyond that, and leaves at the deployer | 0.016 |
 
-Most of it is the rent of the accounts, at 2,575 lamports for a byte. The script asks the chain for the rent, so its number is the right
-one.
+Most of it is the rent of the accounts, at 2,575 lamports for a byte, and it does not come back. The script asks the chain for the rent, so
+its number is the right one.
 
 The public node of Solana is slow and refuses much. With `MAINNET_RPC` the scripts ask your own. They never print its address.
+
+```
+MAINNET_RPC="<your node>" node scripts/mainnet/deploy.ts                                                    # Git Bash
+$env:MAINNET_RPC = "<your node>"; node scripts/mainnet/deploy.ts                                            # PowerShell
+```
 
 ## 4. Keeper
 
@@ -110,7 +120,9 @@ so that two of them overlap. That needs the Pro plan, on the free one the deploy
 |---|---|
 | `KEEPER_KEY` | the content of the key file, 64 numbers |
 | `CRON_SECRET` | at least 16 random letters and digits. Vercel sends it, and nobody else can start the keeper |
-| `KEEPER_RPC` | a quick node near the function (`iad1`). Without it the one of the site, `RPC_URL` |
+| `KEEPER_RPC` | a quick node near the function (`iad1`), with a key of its own. Without it the one of the site, `RPC_URL` |
+
+With the node of the site, whoever floods the site also stops the keeper.
 
 ```
 vercel env add KEEPER_KEY production --sensitive < ~/percolean-keys/keeper.json                              # Git Bash
@@ -149,23 +161,33 @@ coin on the [local chain](LOCAL.md), with the same program of Raydium.
 
 Until now whoever has the key of the deployer can replace both programs and take everything that is in them.
 
+Choose one of these two. The script does not ask again, and neither can be taken back with it.
+
+**A multisig**, for example with [Squads](https://squads.so): a mistake can still be repaired, and one stolen key is not enough to take the
+money. Take the address of the vault, not that of the multisig itself, and send a little SOL to it first. The script refuses an address that
+can never sign or was never used.
+
 ```
 node scripts/mainnet/authority.ts <the address of a multisig's vault>
+```
+
+**Nobody**: the programs stay as they are for ever, with every mistake in them.
+
+```
 node scripts/mainnet/authority.ts nobody
 ```
 
-- **A multisig**, for example with [Squads](https://squads.so): a mistake can still be repaired, and one stolen key is not enough to take
-  the money. Take the address of the vault, not that of the multisig itself, and send a little SOL to it first. The script refuses an
-  address that can never sign or was never used.
-- **Nobody**: the programs stay as they are for ever, with every mistake in them.
-
-Neither can be taken back with this script. The admin stays with the key of the deployer. He can set the terms of later launches within
-narrow limits, the wallet for the protocol's fees, and the record of Raydium with the fees of the pools that are made from then on. He can
-change nothing else in a coin that exists. Keep this key offline.
+The admin stays with the key of the deployer. He can set the terms of later launches within narrow limits, the wallet for the protocol's
+fees, and the record of Raydium with the fees of the pools that are made from then on. He can change nothing else in a coin that exists.
+Keep this key offline.
 
 ## 7. Open the site
 
 Bring the branch `try` into `main` and push. The site builds itself again and is open.
+
+Each function counts the visits of an address for itself, so the limits of the site hold up one visitor and not a crowd. In the project on
+Vercel, under Firewall, add a rule that limits how often one address may ask: 1,200 times a minute for paths that begin with `/api/` or
+`/coin/`, and 20 times a minute for `/api/coin`. Under Billing set a spend limit, and at the node a limit for its key.
 
 ## The fees of the protocol
 

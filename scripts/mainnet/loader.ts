@@ -18,7 +18,7 @@ import {
   w,
   ws,
 } from "../../sdk/src/index.ts";
-import { PRIORITY, sendAs, sleep } from "./common.ts";
+import { PRIORITY, readAccounts, sendAs, sleep } from "./common.ts";
 
 const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 const RENT = new PublicKey("SysvarRent111111111111111111111111111111111");
@@ -29,11 +29,15 @@ const BUFFER_HEAD = 37;
 const DATA_HEAD = 45;
 const PROGRAM_SIZE = 36;
 
-/** Every so many ms a piece is sent, and after so many pieces there is a new blockhash. The public nodes allow this much. */
+/** Every so many ms a piece is sent. The public nodes allow this much. */
 const PAUSE = 250;
-const PIECES_FOR_A_HASH = 40;
-/** What writing a piece may take. */
+/** So many wait for the answer of the node at most. One that allows less gets less. */
+const WAITING = 4;
+/** In ms. Mainnet takes a blockhash for half a minute. */
+const HASH_LASTS = 8_000;
+/** What writing a piece may take, and what it costs in lamports. */
 const UNITS = 6_000;
+const FEE = 5_000 + (UNITS * Number(PRIORITY)) / 1e6;
 
 const u32 = (n: number) => Uint8Array.of(n & 255, (n >>> 8) & 255, (n >>> 16) & 255, n >>> 24);
 const dataOf = (program: PublicKey) => PublicKey.findProgramAddressSync([program.toBytes()], LOADER)[0];
@@ -48,20 +52,15 @@ const write = (buffer: PublicKey, authority: PublicKey, offset: number, bytes: U
 export type Deployed = { readonly bytes: Uint8Array; readonly authority: PublicKey | null };
 
 export async function readProgram(rpc: Connection, program: PublicKey): Promise<Deployed | null> {
-  const account = await rpc.getAccountInfo(dataOf(program));
-  // anybody can send lamports to an address before the program is there
-  if (!account?.owner.equals(LOADER)) return null;
-  const { data } = account;
-  return { bytes: data.subarray(DATA_HEAD), authority: data[12] ? new PublicKey(data.subarray(13, DATA_HEAD)) : null };
-}
-
-/** The loader makes a program only at an address without lamports. */
-async function refuseGift(rpc: Connection, program: PublicKey): Promise<void> {
-  for (const key of [program, dataOf(program)]) {
-    if ((await rpc.getBalance(key)) === 0) continue;
-    const why = `Somebody has sent SOL to ${key}, so no program can be made at ${program}.`;
-    throw new Error(`${why} It needs another key, and the build has to know it.`);
-  }
+  const keys = [program, dataOf(program)];
+  const found = await readAccounts(rpc, ...keys);
+  const data = found[1]?.owner.equals(LOADER) && found[1].data;
+  if (data) return { bytes: data.subarray(DATA_HEAD), authority: data[12] ? new PublicKey(data.subarray(13, DATA_HEAD)) : null };
+  // the loader makes a program only at an address without lamports
+  const gift = keys.find((_, n) => found[n]);
+  if (!gift) return null;
+  const why = `Somebody has sent SOL to ${gift}, so no program can be made at ${program}.`;
+  throw new Error(`${why} It needs another key, see step 1 of docs/MAINNET.md.`);
 }
 
 /** The account of a program can be longer than the program. */
@@ -77,12 +76,14 @@ const bufferOf = (authority: Keypair, bytes: Uint8Array) =>
  * upgrade the most of it is left over.
  */
 export async function costOf(rpc: Connection, authority: Keypair, program: PublicKey, bytes: Uint8Array): Promise<number> {
-  const there = await readProgram(rpc, program);
+  const [me, there] = [authority.publicKey, await readProgram(rpc, program)];
   if (there && holds(there.bytes, bytes)) return 0;
-  if (!there) await refuseGift(rpc, program);
+  if (there && !there.authority?.equals(me)) throw new Error(`${program} is there with other bytes, and ${me} cannot change it.`);
   const rent = (size: number) => rpc.getMinimumBalanceForRentExemption(size);
-  const buffer = (await rent(BUFFER_HEAD + bytes.length)) - (await rpc.getBalance(bufferOf(authority, bytes).publicKey));
-  const fees = 3_000_000;
+  const [begun] = await readAccounts(rpc, bufferOf(authority, bytes).publicKey);
+  const buffer = (await rent(BUFFER_HEAD + bytes.length)) - (begun?.lamports ?? 0);
+  // the run that has begun it has paid fees already
+  const fees = begun ? 1_500_000 : 3_000_000;
   if (there) return fees + buffer;
   return fees + buffer + (await rent(PROGRAM_SIZE)) + (await rent(DATA_HEAD - BUFFER_HEAD)) - (await rent(0));
 }
@@ -96,22 +97,33 @@ async function fill(rpc: Connection, authority: Keypair, buffer: PublicKey, byte
   const starts = Array.from({ length: Math.ceil(bytes.length / most) }, (_, i) => i * most);
   const pieces = starts.map((at) => ({ at, bytes: bytes.subarray(at, at + most) }));
   for (;;) {
-    const there = (await rpc.getAccountInfo(buffer))?.data.subarray(BUFFER_HEAD) ?? new Uint8Array();
+    const [account, payer] = await readAccounts(rpc, buffer, me);
+    // it would write into nothing for ever, and pay for it
+    if (!account) throw new Error("What was written is gone, because another run has made the program of it. Run this again.");
+    const there = account.data.subarray(BUFFER_HEAD);
     const missing = pieces.filter((one) => Buffer.compare(there.subarray(one.at, one.at + one.bytes.length), one.bytes) !== 0);
     if (missing.length === 0) return;
-    log(`${pieces.length - missing.length} of ${pieces.length} pieces are written`);
+    if ((payer?.lamports ?? 0) < missing.length * FEE) throw new Error(`${me} has no SOL left for the fees. Run this again.`);
     let blockhash = "";
-    const sent: Promise<unknown>[] = [];
+    let until = 0;
+    const waiting = new Set<Promise<unknown>>();
     for (const [i, one] of missing.entries()) {
-      if (i % PIECES_FOR_A_HASH === 0) ({ blockhash } = await rpc.getLatestBlockhash("confirmed"));
+      if (Date.now() >= until) {
+        ({ blockhash } = await rpc.getLatestBlockhash("confirmed"));
+        until = Date.now() + HASH_LASTS;
+        log(`${pieces.length - missing.length + i} of ${pieces.length} pieces are sent`);
+      }
       const piece = write(buffer, me, one.at, one.bytes);
       const transaction = buildTransaction([piece], { payer: me, blockhash, units: UNITS, priorityFee: PRIORITY });
       transaction.sign([authority]);
       // what gets lost is sent again in the next round
-      sent.push(rpc.sendRawTransaction(transaction.serialize(), { skipPreflight: true, maxRetries: 5 }).catch(() => {}));
+      const answer = rpc.sendRawTransaction(transaction.serialize(), { skipPreflight: true, maxRetries: 5 }).catch(() => {});
+      const sent: Promise<unknown> = answer.then(() => waiting.delete(sent));
+      waiting.add(sent);
       await sleep(PAUSE);
+      if (waiting.size >= WAITING) await Promise.race(waiting);
     }
-    await Promise.all(sent);
+    await Promise.all(waiting);
     await sleep(4_000);
   }
 }
@@ -121,10 +133,9 @@ export async function deploy(rpc: Connection, authority: Keypair, program: Keypa
   const [me, id, data] = [authority.publicKey, program.publicKey, dataOf(program.publicKey)];
   const there = await readProgram(rpc, id);
   if (there && holds(there.bytes, bytes)) return log("is there already");
-  if (there && !there.authority?.equals(me)) throw new Error(`${id} is there with other bytes, and ${me} cannot change it.`);
 
   const buffer = bufferOf(authority, bytes);
-  if (!(await rpc.getAccountInfo(buffer.publicKey))) {
+  if (!(await readAccounts(rpc, buffer.publicKey))[0]) {
     const size = BUFFER_HEAD + bytes.length;
     const init = call(LOADER, [w(buffer.publicKey), r(me)], u32(0));
     await sendAs(rpc, [authority, buffer], [create(me, buffer.publicKey, await rpc.getMinimumBalanceForRentExemption(size), size), init]);
