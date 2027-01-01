@@ -101,16 +101,13 @@ it.
 
 ## Check what is on mainnet
 
-[solana-verify](https://github.com/solana-foundation/solana-verifiable-build) builds a program from this repository in a container and
-compares it with the one on the chain. That needs Docker, 8 GB of memory and about an hour:
+The explorer says from which commit both programs are built, and with which command everybody can repeat it:
+[launchpad](https://explorer.solana.com/address/Ftu4qfmHuaCiL3edJbx21QQG7P4iZeaEXApJg1u8KTLB/verified-build),
+[core](https://explorer.solana.com/address/9dY6mvKc2Douq8DwpLtu7rdurYsagsrs2LTHgjRu2q2/verified-build).
 
-```
-solana-verify verify-from-repo --url https://api.mainnet-beta.solana.com --library-name percolean_pad \
-  --program-id Ftu4qfmHuaCiL3edJbx21QQG7P4iZeaEXApJg1u8KTLB https://github.com/wiz-exe/percolean
-```
-
-For the core it is `percolean_core` and `9dY6mvKc2Douq8DwpLtu7rdurYsagsrs2LTHgjRu2q2`. At the end it asks whether to write something on the
-chain, and the answer is `n`. It leaves out the zeros at the end of a program, so its sums are not those of
+[solana-verify](https://github.com/solana-foundation/solana-verifiable-build) builds a program in a container and compares it with the one
+on the chain. That needs Docker, 8 GB of memory and about an hour. At the end it asks whether to write something on the chain, and the
+answer is `n`. It leaves out the zeros at the end of a program, so its sums are not those of
 [networks/mainnet.json](networks/mainnet.json).
 
 All that it can run is `cargo build-sbf`. So the two crates here are empty, and cargo calls [scripts/lean-ld](scripts/lean-ld) as their

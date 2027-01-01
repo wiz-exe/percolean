@@ -161,7 +161,15 @@ coin on the [local chain](LOCAL.md), with the same program of Raydium.
 
 Until now whoever has the key of the deployer can replace both programs and take everything that is in them.
 
-Choose one of these two. The script does not ask again, and neither can be taken back with it.
+Two scripts need this right, so run them first. One writes on the chain where to report a hole, the other from which commit on GitHub both
+programs are built. An hour later the same command tells whether explorers call them verified.
+
+```
+node scripts/mainnet/security.ts
+node scripts/mainnet/verify.ts <commit>
+```
+
+Then choose one of these two. The script does not ask again, and neither can be taken back with it.
 
 **A multisig**, for example with [Squads](https://squads.so): a mistake can still be repaired, and one stolen key is not enough to take the
 money. Take the address of the vault, not that of the multisig itself, and send a little SOL to it first. The script refuses an address that
