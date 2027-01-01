@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# cargo build-sbf calls this as its linker (.cargo/config.toml). It does not link: it builds the Lean program that has the name of the crate
+# with scripts/build.sh, and writes it to where the library is expected. cargo does not see when a Lean source changes, so somebody who has
+# a target/ already deletes it first.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+while [ "$1" != -o ]; do shift; done
+so="$2"
+
+# The container of the verifier has no Lean. The sum belongs to the version in lean-toolchain.
+if ! PATH="$HOME/.elan/bin:$PATH" command -v lake > /dev/null; then
+  version="$(sed 's/.*:v//' programs/pad/lean-toolchain)"
+  lean="lean-$version-linux"
+  curl -fsSL --retry 5 --retry-all-errors -o "$HOME/lean.zip" \
+    "https://github.com/leanprover/lean4/releases/download/v$version/$lean.zip"
+  sha256sum --check --quiet <<< "92a996be487b48e1c2f2985be6b150490475c94d02f5a5e26665a9dab780902a  $HOME/lean.zip"
+  unzip -q "$HOME/lean.zip" -d "$HOME"
+  rm "$HOME/lean.zip"
+  export PATH="$HOME/$lean/bin:$PATH"
+fi
+
+# Lake starts as many compilers as the computer has CPUs. A container sees all of them, also if it may use only four and 8 GB of memory.
+export LEAN_NUM_THREADS="${LEAN_NUM_THREADS:-4}"
+case "$(basename "$so" .so)" in
+  percolean_core)
+    bash scripts/build.sh core
+    cp build/percolean_core.so "$so" ;;
+  percolean_pad)
+    bash scripts/build.sh pad mainnet
+    cp build/mainnet/percolean_pad.so "$so" ;;
+  *) echo "there is no Lean program for $so" >&2; exit 1 ;;
+esac

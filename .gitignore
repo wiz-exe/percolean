@@ -5,6 +5,7 @@ node_modules/
 .venv/
 .lake/
 build/
+target/
 /local/
 __pycache__/
 *.pyc

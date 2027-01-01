@@ -14,28 +14,25 @@ set -euo pipefail
 export PATH="$HOME/.elan/bin:$PATH"
 what="${1:-pad}" network="${2:-local}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
-there="$HOME/percolean/programs"
+# its own folder: what lies there is deleted below, and ~/percolean may be this repository
+there="$HOME/.cache/percolean"
 out="$here/build"
 [ "$network" = local ] || out="$out/$network"
 case "$what" in core) project=core ;; *) project=pad ;; esac
 mkdir -p "$there/$project" "$out"
-# only what is ours: .lake holds the packages and what Lake built
-rsync -rt --delete --exclude .lake --exclude build --exclude lake-manifest.json "$here/programs/$project/" "$there/$project/"
-[ -f "$here/programs/$project/lake-manifest.json" ] && cp "$here/programs/$project/lake-manifest.json" "$there/$project/"
 cd "$there/$project"
+# only what is ours: .lake holds the packages and what Lake built
+find . -mindepth 1 -maxdepth 1 ! -name .lake ! -name build -exec rm -r {} +
+tar -C "$here/programs/$project" --exclude=./.lake --exclude=./build -c . | tar -x --no-same-owner
 [ "$network" = local ] || python3 "$here/scripts/params.py" "$network" Pad/Params.lean
-svm=.lake/packages/lean-svm/.lake/build/bin/lean-svm
-paths=.lake/build/lib/lean
-for p in .lake/packages/*/; do paths="$paths:${p}.lake/build/lib/lean"; done
-mkdir -p build
 case "$what" in
   core)
     lake build PercoleanCore
-    LEAN_PATH="$paths" "$svm" build PercoleanCore Percolean.Core.program -o build/percolean_core.so --certify
+    lake exe lean-svm build PercoleanCore Percolean.Core.program -o build/percolean_core.so --certify
     cp build/percolean_core.so "$out/" ;;
   pad)
     lake build Pad.Main
-    LEAN_PATH="$paths" "$svm" build Pad.Main Pad.program -o build/percolean_pad.so --certify
+    lake exe lean-svm build Pad.Main Pad.program -o build/percolean_pad.so --certify
     cp build/percolean_pad.so "$out/" ;;
   check) lake build Pad.Main ;;
   proofs) lake build Proofs ;;

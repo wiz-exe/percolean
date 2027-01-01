@@ -1,0 +1,8 @@
+# Only for the hosted verifier of Solana, which can run nothing but "cargo build-sbf". The two crates are empty. In place of the linker
+# .cargo/config.toml names scripts/lean-ld, and that builds the Lean programs from source. Without cargo it is scripts/build.sh.
+[workspace]
+members = ["programs/core", "programs/pad"]
+resolver = "2"
+
+[workspace.metadata.cli]
+solana = "4.0.2"
