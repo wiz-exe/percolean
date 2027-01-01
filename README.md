@@ -106,10 +106,10 @@ compares it with the one on the chain. That needs Docker, 8 GB of memory and abo
 
 ```
 solana-verify verify-from-repo --url https://api.mainnet-beta.solana.com --library-name percolean_pad \
-  --program-id 2wBEJAecXgSCBqLFW5P7DtSf5GD4AxYnESshM989CwJp https://github.com/wiz-exe/percolean
+  --program-id Ftu4qfmHuaCiL3edJbx21QQG7P4iZeaEXApJg1u8KTLB https://github.com/wiz-exe/percolean
 ```
 
-For the core it is `percolean_core` and `JCVmLZvLoTypuRBTSfafJ9Cckxp4HLmhh173Yun1eXGf`. At the end it asks whether to write something on the
+For the core it is `percolean_core` and `9dY6mvKc2Douq8DwpLtu7rdurYsagsrs2LTHgjRu2q2`. At the end it asks whether to write something on the
 chain, and the answer is `n`. It leaves out the zeros at the end of a program, so its sums are not those of
 [networks/mainnet.json](networks/mainnet.json).
 

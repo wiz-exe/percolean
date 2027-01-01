@@ -29,8 +29,8 @@ const BUFFER_HEAD = 37;
 const DATA_HEAD = 45;
 const PROGRAM_SIZE = 36;
 
-/** Every so many ms a piece is sent. The public nodes allow this much. */
-const PAUSE = 250;
+/** Every so many ms a piece is sent. The public node takes 20 transactions in 10 seconds. */
+const PAUSE = 600;
 /** So many wait for the answer of the node at most. One that allows less gets less. */
 const WAITING = 4;
 /** In ms. Mainnet takes a blockhash for half a minute. */
@@ -39,8 +39,8 @@ const HASH_LASTS = 8_000;
 const UNITS = 6_000;
 const FEE = 5_000 + (UNITS * Number(PRIORITY)) / 1e6;
 
-const u32 = (n: number) => Uint8Array.of(n & 255, (n >>> 8) & 255, (n >>> 16) & 255, n >>> 24);
-const dataOf = (program: PublicKey) => PublicKey.findProgramAddressSync([program.toBytes()], LOADER)[0];
+export const u32 = (n: number) => Uint8Array.of(n & 255, (n >>> 8) & 255, (n >>> 16) & 255, n >>> 24);
+export const dataOf = (program: PublicKey) => PublicKey.findProgramAddressSync([program.toBytes()], LOADER)[0];
 
 const create = (payer: PublicKey, account: PublicKey, rent: number, size: number) =>
   call(SYSTEM_PROGRAM, [ws(payer), ws(account)], pack(u32(0), BigInt(rent), BigInt(size), LOADER.toBytes()));

@@ -71,9 +71,9 @@ record is not as the terms expect it: 0.03% for the pool, 0.97% for the coin of 
 at most 0.2 SOL.
 
 Then it says how much SOL to send to which address and waits for it. It deploys Core and the launch program, makes the config, pays a
-reserve of 0.01 SOL into Core's vault, makes the lookup table, and reads everything back. That takes two minutes with a good node, and six
-with one that allows one transaction in a second. If it stops or the window is closed, start it again. It goes on where it was, and what is
-on the chain already is not paid twice.
+reserve of 0.01 SOL into Core's vault, makes the lookup table, and reads everything back. That takes four minutes, and six with a node that
+allows one transaction in a second. If it stops or the window is closed, start it again. It goes on where it was, and what is on the chain
+already is not paid twice.
 
 | What | SOL |
 |---|---|

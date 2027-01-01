@@ -65,7 +65,9 @@ async function askAgain(url: string, init: RequestInit): Promise<Response> {
       const why = isOften ? "The plan of the node is used up." : "The node does not answer.";
       throw new Error(`${why} Run this again later.`);
     }
-    await sleep(500 + 1_000 * Math.random());
+    // a busy node says for how many seconds it wants no more questions, and it also counts those that it refuses
+    const rest = Math.min(Number(answer?.headers.get("retry-after")) || 0, 15);
+    await sleep(1_000 * rest + 500 + 1_000 * Math.random());
   }
 }
 
