@@ -1,4 +1,4 @@
-import Proofs.CurveFormulas
+import Proofs.Price
 
 /-!
 # The quote: how much the vault takes, and at what price (SPEC 7)
@@ -7,17 +7,21 @@ A trader opens or closes a position against the vault, and in the same step the 
 This file says what every success of the functions behind it means:
 
 1. A side that `means` allows has an initial margin that is not above the vault's money in Core, and there is no larger side of
-   which this is true, up to ten million dollars.
-2. A new position is never larger than asked, and stays within all limits. After it the vault has the initial margin of both
-   sides of the users, which is at least what I8 asks for. A fill that only reduces a position is taken at any size, because
-   no side grows, and I8 never asks for more then.
-3. The trader's price is never better than the mark, nor better than the average price of the coins. So the vault pays for
-   its coins no more, and gets for them no less, than they are worth at that price. The curve rounds to a whole base unit
-   of USDC, and less than that is all that can be missing.
-4. The vault is never long and short at the same time (I6).
+   which this is true, up to 10,000 SOL.
+2. A new position is never larger than asked, and stays within all limits. The vault's money is at least the initial margin of both
+   sides of the users as they are with it, and I8 never asks for more than that. The side that it does not open has the coins of no more
+   than three quarters of Core's band. A fill that only reduces a position is taken at any size, because no side grows, and I8 never
+   asks for more then.
+3. The fair price is never better for the trader than the average price of the coins. So the vault pays for its coins no more, and gets
+   for them no less, than they are worth at that price. The curve rounds to a whole lamport, and less than that is all that can be
+   missing. While the mark is on the wrong side of the exit price, the fair price is as much worse than the average.
+4. It can be better than the mark, and then the vault pays the difference at once. That is never more than the band in which Core asks
+   for no more margin, and never more than what the vault has to spare.
+5. The vault is never long and short at the same time (I6).
 
 A quantity is in size units: one is 10 ^ 4 base units of the coin. A price is what 10 ^ 6 size units cost. So `q` size units
-are worth `q * price / 10 ^ 6` base units of USDC. The fair price of a fill is its price without the spread.
+are worth `q * price / 10 ^ 6` lamports. The fair price of a fill is its price without the spread. What a trader pays in the
+end, also at the edge of the band, is in `Proofs.Program`.
 
 `floor(a b / d)` is written `a * b / d`, and `ceil(a b / d)` is written `(a * b + d - 1) / d`.
 -/
@@ -34,15 +38,15 @@ private theorem ten10 : (10000000000 : UInt64).toNat = 10 ^ 10 := rfl
 
 /-! ## 1. What the vault's money can carry -/
 
-/- The contracts that the vault's money can carry are worth `money / (im + 20 bps)`, but at most ten million dollars. Money
-below 100,000, the smallest margin, carries nothing. A tier has an `im` of at most 10 ^ 4, so `im + 20` does not wrap. -/
+/- The contracts that the vault's money can carry are worth `money / (im + 20 bps)`, but at most 10,000 SOL. Less than 0.001 SOL, the
+smallest margin, carries nothing. A tier has an `im` of at most 10 ^ 4, so `im + 20` does not wrap. -/
 theorem means_ok {money im mark carry : UInt64} (h : means money im mark s = .ok carry s')
     (him : im.toNat + 20 < 2 ^ 64) :
-    carry.toNat = (if money.toNat < 100000 then 0 else
+    carry.toNat = (if money.toNat < 1000000 then 0 else
       min (money.toNat * 10 ^ 4 / (im.toNat + 20)) (10 ^ 13) * 10 ^ 6 / mark.toNat) ∧
-    (100000 ≤ money.toNat → 0 < mark.toNat) ∧ s' = s := by
+    (1000000 ≤ money.toNat → 0 < mark.toNat) ∧ s' = s := by
   unfold means at h
-  split at h <;> rename_i hm <;> rw [lt_toNat, show (100000 : UInt64).toNat = 100000 from rfl] at hm
+  split at h <;> rename_i hm <;> rw [lt_toNat, show leastMargin.toNat = 1000000 from rfl] at hm
   · obtain ⟨rfl, rfl⟩ := pure_ok h
     rw [ite_eq_left hm]
     exact ⟨rfl, fun hn => by omega, rfl⟩
@@ -55,9 +59,9 @@ theorem means_ok {money im mark carry : UInt64} (h : means money im mark s = .ok
     rw [ite_eq_right hm]
     exact ⟨hcarry, fun _ => hmark, rfl⟩
 
-/- `part` base units of 10 ^ -4 are not more than `money` before the rounding exactly if they are not after it. -/
-private theorem money_covers {part money : Nat} (hm : 100000 ≤ money) :
-    max 100000 ((part + 9999) / 10 ^ 4) ≤ money ↔ part ≤ money * 10 ^ 4 := by
+/- `part`, in units of 10 ^ -4 lamports, is not more than `money` before the rounding exactly if it is not after it. -/
+private theorem money_covers {part money : Nat} (hm : 1000000 ≤ money) :
+    max 1000000 ((part + 9999) / 10 ^ 4) ≤ money ↔ part ≤ money * 10 ^ 4 := by
   omega
 
 /- The vault's money covers the initial margin of every quantity that `means` allows. -/
@@ -76,7 +80,7 @@ theorem means_keeps {money im mark carry : UInt64} (h : means money im mark s = 
       (Nat.min_le_left _ _))
     exact (money_covers (Nat.not_lt.mp hm)).mpr (Nat.le_trans h2 (Nat.div_mul_le_self _ _))
 
-/- The vault does not refuse more than it must: a quantity that is worth at most ten million dollars and whose initial margin
+/- The vault does not refuse more than it must: a quantity that is worth at most 10,000 SOL and whose initial margin
 the vault's money covers is one that `means` allows. -/
 theorem means_most {money im mark carry : UInt64} (h : means money im mark s = .ok carry s')
     (him : im.toNat + 20 < 2 ^ 64) {q : Nat} (hworth : worth q mark.toNat ≤ 10 ^ 13)
@@ -85,35 +89,47 @@ theorem means_most {money im mark carry : UInt64} (h : means money im mark s = .
   unfold margin at hq
   split at hq
   · omega
-  have hmoney : 100000 ≤ money.toNat := Nat.le_trans (Nat.le_max_left _ _) hq
+  have hmoney : 1000000 ≤ money.toNat := Nat.le_trans (Nat.le_max_left _ _) hq
   rw [ite_eq_right (Nat.not_lt.mpr hmoney)] at hcarry
   have h1 := (money_covers hmoney).mp hq
   rw [hcarry, Nat.le_div_iff_mul_le (hmark hmoney)]
   exact worth_le.mp (Nat.le_min.mpr ⟨(Nat.le_div_iff_mul_le (by omega)).mpr h1, hworth⟩)
 
-/- What the money can carry counts only if it is enough for the side that the order does not open. If it is not, the vault
-opens nothing. -/
-theorem carries_ok (carry other : UInt64) :
-    (carries carry other).toNat = if carry.toNat < other.toNat then 0 else carry.toNat := by
-  unfold carries
-  split <;> rename_i h <;> rw [lt_toNat] at h
-  · rw [ite_eq_left h]
-    rfl
-  · rw [ite_eq_right h]
+/- The contracts whose coins are three quarters of `band` bps of the coins on the curve, rounded down. A contract has 10 ^ 4 coins. -/
+def roomFor (y band : Nat) : Nat := y * (3 * band) / (4 * 10 ^ 8)
 
-/- The other side is no reason to refuse an order while the vault has the initial margin of that side, up to ten million
-dollars. I8 says that it has it while both sides of the users have contracts. -/
-theorem carries_most {money im mark carry other : UInt64} (h : means money im mark s = .ok carry s')
+/- What the money can carry counts only if it is enough for the side that the order does not open, and if that side has no more contracts
+than `roomFor` gives. Otherwise the vault opens nothing. -/
+theorem carries_ok {carry other y band can : UInt64} (h : carries carry other y band s = .ok can s') (hband : band.toNat ≤ 10 ^ 4) :
+    can.toNat = (if carry.toNat < other.toNat ∨ roomFor y.toNat band.toNat < other.toNat then 0 else carry.toNat) ∧ s' = s := by
+  unfold carries at h
+  obtain ⟨most, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨_, hmost, rfl⟩ := fl_ok h1
+  obtain ⟨rfl, rfl⟩ := pure_ok k1
+  rw [show (3 * band).toNat = 3 * band.toNat from mul_toNat (show 3 * band.toNat < 2 ^ 64 by omega)] at hmost
+  change most.toNat = roomFor y.toNat band.toNat at hmost
+  have hc : (decide (carry < other) || decide (most < other)) = true ↔
+      carry.toNat < other.toNat ∨ roomFor y.toNat band.toNat < other.toNat := by
+    rw [Bool.or_eq_true, decide_eq_true_eq, decide_eq_true_eq, lt_toNat, lt_toNat, hmost]
+  refine ⟨?_, rfl⟩
+  split <;> rename_i hn
+  · rw [ite_eq_left (hc.mp hn)]
+    rfl
+  · rw [ite_eq_right (mt hc.mpr hn)]
+
+/- The other side is no reason to refuse an order while it has no more contracts than `roomFor` gives, and while the vault has the initial
+margin of that side, up to 10,000 SOL. I8 says that it has it while both sides of the users have contracts. -/
+theorem carries_most {money im mark carry other y band can : UInt64} {s1 s1' : SvmState} (h : means money im mark s1 = .ok carry s1')
     (him : im.toNat + 20 < 2 ^ 64) (hworth : worth other.toNat mark.toNat ≤ 10 ^ 13)
-    (hother : margin other.toNat mark.toNat im.toNat ≤ money.toNat) : carries carry other = carry := by
-  unfold carries
-  rw [ite_eq_right]
-  rw [lt_toNat, Nat.not_lt]
-  exact means_most h him hworth hother
+    (hother : margin other.toNat mark.toNat im.toNat ≤ money.toNat) (hcan : carries carry other y band s = .ok can s')
+    (hband : band.toNat ≤ 10 ^ 4) (hroom : other.toNat ≤ roomFor y.toNat band.toNat) : can.toNat = carry.toNat := by
+  have hcarry := means_most h him hworth hother
+  rw [(carries_ok hcan hband).1, ite_eq_right (by omega)]
 
 /-! ## 2. How much of an order the vault takes
 
-`carry` is what `carries` gives for the order. -/
+`carry` is what `carries` gives for the order. Where `means` or `carries` is in the theorem too, `carry` is what `means` gives, and `can` is
+what `carries` makes of it. -/
 
 /- A new long is the smallest of what is asked, what the limits leave after the open longs, and what the curve can give
 without its last coin. -/
@@ -174,52 +190,93 @@ theorem shortSize_half {asked cap carry stock longs shorts q : UInt64}
   have h3 := ((shortSize_limits h).2 hq).2.2
   omega
 
-/- A side within `limitOf` stands for at most `bps` of the coins that the curve still has for buyers, now and in the pool. -/
-theorem limitOf_share {y yEnd lp bps limit : UInt64} (h : limitOf y yEnd lp bps s = .ok limit s') {side : Nat}
-    (hside : side ≤ limit.toNat) : side * 10 ^ 4 * 10 ^ 4 ≤ (y.toNat - yEnd.toNat + lp.toNat) * bps.toNat := by
-  obtain ⟨_, hlimit, _⟩ := limitOf_ok h
-  generalize (y.toNat - yEnd.toNat + lp.toNat) * bps.toNat = coins at hlimit ⊢
+/- A side within `limitOf` stands for at most `bps` of the coins that the limits are a share of (`coinsFor`). -/
+theorem limitOf_share {x y lp mark bps limit : UInt64} (h : limitOf x y lp mark bps s = .ok limit s') {side : Nat}
+    (hside : side ≤ limit.toNat) :
+    side * 10 ^ 4 * 10 ^ 4 ≤ coinsFor x.toNat y.toNat lp.toNat mark.toNat * bps.toNat := by
+  obtain ⟨hlimit, _⟩ := limitOf_ok h
+  generalize coinsFor x.toNat y.toNat lp.toNat mark.toNat * bps.toNat = coins at hlimit ⊢
   omega
 
-/- No new long takes the longs of all users above their share of the coins that the curve has before the fill. Later the share
-can be larger, because the vault and other buyers take coins from the curve. -/
-theorem longSize_share {asked y yEnd lp maxLong cap carry longs q : UInt64} {s1 s1' : SvmState}
-    (hcap : limitOf y yEnd lp maxLong s1 = .ok cap s1') (h : longSize asked y yEnd cap carry longs s = .ok q s')
+/- No new long takes the longs of all users above their share of the coins, counted on the curve before the fill and at Core's mark. Later
+the share can be larger, because the vault and other buyers take coins from the curve. -/
+theorem longSize_share {asked x y yEnd lp mark maxLong cap carry longs q : UInt64} {s1 s1' : SvmState}
+    (hcap : limitOf x y lp mark maxLong s1 = .ok cap s1') (h : longSize asked y yEnd cap carry longs s = .ok q s')
     (hq : 0 < q.toNat) :
-    (longs.toNat + q.toNat) * 10 ^ 4 * 10 ^ 4 ≤ (y.toNat - yEnd.toNat + lp.toNat) * maxLong.toNat :=
+    (longs.toNat + q.toNat) * 10 ^ 4 * 10 ^ 4 ≤ coinsFor x.toNat y.toNat lp.toNat mark.toNat * maxLong.toNat :=
   limitOf_share hcap ((longSize_limits h).2 hq).1
 
-/- No new short takes the shorts of all users above their share of the coins that the curve has before the fill. -/
-theorem shortSize_share {asked y yEnd lp maxShort cap carry stock longs shorts q : UInt64} {s1 s1' : SvmState}
-    (hcap : limitOf y yEnd lp maxShort s1 = .ok cap s1') (h : shortSize asked cap carry stock longs shorts s = .ok q s')
+/- No new short takes the shorts of all users above their share of these coins. -/
+theorem shortSize_share {asked x y lp mark maxShort cap carry stock longs shorts q : UInt64} {s1 s1' : SvmState}
+    (hcap : limitOf x y lp mark maxShort s1 = .ok cap s1') (h : shortSize asked cap carry stock longs shorts s = .ok q s')
     (hq : 0 < q.toNat) :
-    (shorts.toNat + q.toNat) * 10 ^ 4 * 10 ^ 4 ≤ (y.toNat - yEnd.toNat + lp.toNat) * maxShort.toNat :=
+    (shorts.toNat + q.toNat) * 10 ^ 4 * 10 ^ 4 ≤ coinsFor x.toNat y.toNat lp.toNat mark.toNat * maxShort.toNat :=
   limitOf_share hcap ((shortSize_limits h).2 hq).1
 
+/- When the pool is open, the contracts of a side that grew up to its limit are worth at the mark no more than `bps` of the pool's money,
+or less than `bps` of one lamport more. -/
+theorem limitOf_worth {x y mark bps limit : UInt64} (h : limitOf x y 0 mark bps s = .ok limit s') {side : Nat}
+    (hside : side ≤ limit.toNat) : side * mark.toNat * 10 ^ 4 ≤ (x.toNat + 1) * bps.toNat * 10 ^ 6 := by
+  have h1 := limitOf_share h hside
+  have h2 := Nat.le_of_lt (coinsFor_worth x.toNat y.toNat mark.toNat).2
+  rw [show (0 : UInt64).toNat = 0 from rfl] at h1
+  generalize coinsFor x.toNat y.toNat 0 mark.toNat = coins at h1 h2
+  refine Nat.le_of_mul_le_mul_right (c := 10 ^ 4) ?_ (by decide)
+  calc side * mark.toNat * 10 ^ 4 * 10 ^ 4 = side * 10 ^ 4 * 10 ^ 4 * mark.toNat := by
+        rw [Nat.mul_right_comm side, Nat.mul_right_comm (side * 10 ^ 4)]
+    _ ≤ coins * bps.toNat * mark.toNat := Nat.mul_le_mul_right _ h1
+    _ = coins * mark.toNat * bps.toNat := Nat.mul_right_comm _ _ _
+    _ ≤ (x.toNat + 1) * 10 ^ 10 * bps.toNat := Nat.mul_le_mul_right _ h2
+    _ = (x.toNat + 1) * bps.toNat * 10 ^ 6 * 10 ^ 4 := by rw [Nat.mul_right_comm, Nat.mul_assoc _ (10 ^ 6)]
+
 /- One side grows to at most what `carries` gives, which then is not below the other side: the money covers both. -/
-private theorem grown_keeps {money im mark carry other : UInt64} (h : means money im mark s = .ok carry s')
-    (him : im.toNat + 20 < 2 ^ 64) {side : Nat} (hside : 0 < side) (hle : side ≤ (carries carry other).toNat) :
-    margin (max side other.toNat) mark.toNat im.toNat ≤ money.toNat := by
-  rw [carries_ok] at hle
-  split at hle
-  · omega
-  · exact means_keeps h him (by omega)
+private theorem grown_keeps {money im mark carry other y band can : UInt64} {s1 s1' : SvmState}
+    (h : means money im mark s1 = .ok carry s1') (him : im.toNat + 20 < 2 ^ 64) (hcan : carries carry other y band s = .ok can s')
+    {side : Nat} (hside : 0 < side) (hle : side ≤ can.toNat) : margin (max side other.toNat) mark.toNat im.toNat ≤ money.toNat := by
+  unfold carries at hcan
+  obtain ⟨most, s2, _, k1⟩ := bind_ok hcan
+  obtain ⟨rfl, _⟩ := pure_ok k1
+  split at hle <;> rename_i hc
+  · rw [show (0 : UInt64).toNat = 0 from rfl] at hle
+    omega
+  · rw [Bool.or_eq_true, not_or, decide_eq_true_eq, lt_toNat] at hc
+    exact means_keeps h him (by omega)
 
-/- After a new long the vault has the initial margin of both sides of the users, however little it had before: with less it
-takes no order that opens something. -/
-theorem longSize_keeps {money im mark carry asked y yEnd cap longs shorts q : UInt64} {s1 s1' : SvmState}
+/- And then the other side is within its room. -/
+private theorem grown_room {carry other y band can : UInt64} (hcan : carries carry other y band s = .ok can s')
+    (hband : band.toNat ≤ 10 ^ 4) {side : Nat} (hside : 0 < side) (hle : side ≤ can.toNat) :
+    other.toNat ≤ roomFor y.toNat band.toNat := by
+  rw [(carries_ok hcan hband).1] at hle
+  split at hle <;> omega
+
+/- The vault's money is at least the initial margin of both sides of the users as they are with a new long, also if I8 did not hold
+without it: with less money the vault takes no order that opens something. -/
+theorem longSize_keeps {money im mark carry can band asked y yEnd cap longs shorts q : UInt64} {s1 s1' s2 s2' : SvmState}
     (hcarry : means money im mark s1 = .ok carry s1') (him : im.toNat + 20 < 2 ^ 64)
-    (h : longSize asked y yEnd cap (carries carry shorts) longs s = .ok q s') (hq : 0 < q.toNat) :
+    (hcan : carries carry shorts y band s2 = .ok can s2') (h : longSize asked y yEnd cap can longs s = .ok q s') (hq : 0 < q.toNat) :
     margin (max (longs.toNat + q.toNat) shorts.toNat) mark.toNat im.toNat ≤ money.toNat :=
-  grown_keeps hcarry him (by omega) ((longSize_limits h).2 hq).2.1
+  grown_keeps hcarry him hcan (by omega) ((longSize_limits h).2 hq).2.1
 
-/- After a new short the vault has the initial margin of both sides too. -/
-theorem shortSize_keeps {money im mark carry asked cap stock longs shorts q : UInt64} {s1 s1' : SvmState}
+/- The same is true of a new short. -/
+theorem shortSize_keeps {money im mark carry can band y asked cap stock longs shorts q : UInt64} {s1 s1' s2 s2' : SvmState}
     (hcarry : means money im mark s1 = .ok carry s1') (him : im.toNat + 20 < 2 ^ 64)
-    (h : shortSize asked cap (carries carry longs) stock longs shorts s = .ok q s') (hq : 0 < q.toNat) :
+    (hcan : carries carry longs y band s2 = .ok can s2') (h : shortSize asked cap can stock longs shorts s = .ok q s')
+    (hq : 0 < q.toNat) :
     margin (max longs.toNat (shorts.toNat + q.toNat)) mark.toNat im.toNat ≤ money.toNat := by
   rw [Nat.max_comm]
-  exact grown_keeps hcarry him (by omega) ((shortSize_limits h).2 hq).2.1
+  exact grown_keeps hcarry him hcan (by omega) ((shortSize_limits h).2 hq).2.1
+
+/- Nobody opens what nobody could close: the vault takes no long while the shorts of the users have more contracts than `roomFor` gives. -/
+theorem longSize_room {carry can band asked y yEnd cap longs shorts q : UInt64} {s2 s2' : SvmState}
+    (hcan : carries carry shorts y band s2 = .ok can s2') (hband : band.toNat ≤ 10 ^ 4)
+    (h : longSize asked y yEnd cap can longs s = .ok q s') (hq : 0 < q.toNat) : shorts.toNat ≤ roomFor y.toNat band.toNat :=
+  grown_room hcan hband (by omega) ((longSize_limits h).2 hq).2.1
+
+/- And it takes no short while the longs have more. -/
+theorem shortSize_room {carry can band y asked cap stock longs shorts q : UInt64} {s2 s2' : SvmState}
+    (hcan : carries carry longs y band s2 = .ok can s2') (hband : band.toNat ≤ 10 ^ 4)
+    (h : shortSize asked cap can stock longs shorts s = .ok q s') (hq : 0 < q.toNat) : longs.toNat ≤ roomFor y.toNat band.toNat :=
+  grown_room hcan hband (by omega) ((shortSize_limits h).2 hq).2.1
 
 /- A fill that only reduces a position keeps I8 at any size: one side gets smaller, and no side grows. If a side is empty after
 it, the maintenance margin of the other one is enough. -/
@@ -228,20 +285,16 @@ theorem reduce_keeps {longs shorts q mark im mm money : Nat} (hmm : mm ≤ im) (
   ⟨Nat.le_trans (must_mono hmm (Nat.sub_le _ _) (Nat.le_refl _) (Nat.le_refl _)) hbefore,
     Nat.le_trans (must_mono hmm (Nat.le_refl _) (Nat.sub_le _ _) (Nat.le_refl _)) hbefore⟩
 
-/-! ## 3. The price of a fill, and what the coins cost
+/-! ## 3. What the coins of a fill cost -/
 
-The spread of a config is at most 200, so neither the sum nor the difference with 10 ^ 4 wraps. -/
-
-/- A trader who buys `q` contracts pays the larger of the mark and the average price of the coins, rounded up, with the
-spread on top. The vault buys the `n` coins that belong to the contracts, but never the last coin for sale. -/
-theorem fillBuy_ok {x y yEnd stock q mark spread : UInt64} {f : Fill}
-    (h : fillBuy x y yEnd stock q mark spread s = .ok f s') (hspread : 10 ^ 4 + spread.toNat < 2 ^ 64) :
+/- A trader buys `q` contracts. The vault buys the `n` coins that belong to them, but never the last coin for sale. `average` is their
+average price on the curve, rounded up. -/
+theorem coverBuy_ok {x y yEnd stock q : UInt64} {c : Cover} (h : coverBuy x y yEnd stock q s = .ok c s') :
     ∃ n : UInt64, n.toNat = min (q.toNat * 10 ^ 4) (y.toNat - yEnd.toNat - 1) ∧
-      buyCoins x y stock n s = .ok f.after s ∧
-      f.fair.toNat = max mark.toNat ((x.toNat * 10 ^ 10 + (y.toNat - n.toNat) - 1) / (y.toNat - n.toNat)) ∧
-      f.price.toNat = (f.fair.toNat * (10 ^ 4 + spread.toNat) + 9999) / 10 ^ 4 ∧
+      buyCoins x y stock n s = .ok c.after s ∧
+      c.average.toNat = (x.toNat * 10 ^ 10 + (y.toNat - n.toNat) - 1) / (y.toNat - n.toNat) ∧
       yEnd.toNat ≤ y.toNat ∧ q.toNat * 10 ^ 4 < 2 ^ 64 ∧ s' = s := by
-  unfold fillBuy at h
+  unfold coverBuy at h
   obtain ⟨want, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hwant, hfit, rfl⟩ := checkedMul64_ok h1
   rw [ten4] at hwant hfit
@@ -253,35 +306,20 @@ theorem fillBuy_ok {x y yEnd stock q mark spread : UInt64} {f : Fill}
   obtain ⟨average, s3, h3, k3⟩ := bind_ok k2
   obtain ⟨_, haverage, rfl⟩ := cl_ok h3
   rw [hrest, ten10] at haverage
-  obtain ⟨p, s4, h4, k4⟩ := bind_ok k3
-  obtain ⟨_, hp, rfl⟩ := cl_ok h4
-  rw [show (10000 + spread).toNat = 10 ^ 4 + spread.toNat from add_toNat hspread, ten4] at hp
-  obtain ⟨after, s5, h5, k5⟩ := bind_ok k4
-  obtain ⟨_, _, _, _, rfl⟩ := buyCoins_ok h5
-  obtain ⟨rfl, rfl⟩ := pure_ok k5
-  refine ⟨_, hn, h5, ?_, ?_, hend, hfit, rfl⟩
-  · show (larger mark average).toNat = _
-    rw [larger_toNat, haverage]
-  · show p.toNat = ((larger mark average).toNat * _ + 9999) / _
-    rw [hp]
-    generalize (larger mark average).toNat * (10 ^ 4 + spread.toNat) = m
-    omega
+  obtain ⟨after, s4, h4, k4⟩ := bind_ok k3
+  obtain ⟨_, _, _, _, rfl⟩ := buyCoins_ok h4
+  obtain ⟨rfl, rfl⟩ := pure_ok k4
+  exact ⟨_, hn, h4, haverage, hend, hfit, rfl⟩
 
-/- A trader who buys never pays less than the mark, nor less than the average price of the coins that the vault buys for
-him. The spread comes on top. -/
-theorem fillBuy_price {x y yEnd stock q mark spread : UInt64} {f : Fill}
-    (h : fillBuy x y yEnd stock q mark spread s = .ok f s') (hspread : 10 ^ 4 + spread.toNat < 2 ^ 64) :
-    mark.toNat ≤ f.fair.toNat ∧ x.toNat * 10 ^ 10 ≤ f.fair.toNat * f.after.y.toNat ∧ f.fair.toNat ≤ f.price.toNat := by
-  obtain ⟨n, _, hbuy, hfair, hprice, _⟩ := fillBuy_ok h hspread
+/- This average is not below the exact one, `x * 10 ^ 10 / y'`, where `y'` are the coins that stay on the curve. -/
+theorem coverBuy_average {x y yEnd stock q : UInt64} {c : Cover} (h : coverBuy x y yEnd stock q s = .ok c s') :
+    x.toNat * 10 ^ 10 ≤ c.average.toNat * c.after.y.toNat := by
+  obtain ⟨n, _, hbuy, haverage, _⟩ := coverBuy_ok h
   obtain ⟨hlt, _, hy, _, _⟩ := buyCoins_ok hbuy
-  refine ⟨by rw [hfair]; exact Nat.le_max_left _ _, ?_, ?_⟩
-  · refine Nat.le_trans (ceil_bounds _ (y.toNat - n.toNat) (by omega)).1 ?_
-    rw [hy, hfair]
-    exact Nat.mul_le_mul_right _ (Nat.le_max_right _ _)
-  · rw [Nat.mul_add] at hprice
-    omega
+  rw [hy, haverage]
+  exact (ceil_bounds _ (y.toNat - n.toNat) (by omega)).1
 
-/- `n` coins cost their share of `x` out of `d`, rounded up. That is less than one base unit more than `q` contracts are
+/- `n` coins cost their share of `x` out of `d`, rounded up. That is less than one lamport more than `q` contracts are
 worth at a price that is not below the average of the coins. -/
 private theorem cost_lt {x n d q fair : Nat} (hd : 0 < d) (hn : n ≤ q * 10 ^ 4) (hfair : x * 10 ^ 10 ≤ fair * d) :
     (x * n + d - 1) / d * 10 ^ 6 < q * fair + 10 ^ 6 := by
@@ -297,41 +335,37 @@ private theorem cost_lt {x n d q fair : Nat} (hd : 0 < d) (hn : n ≤ q * 10 ^ 4
   rw [Nat.mul_right_comm, Nat.add_mul]
   omega
 
-/- What the vault pays the curve for its coins is covered: at the fair price the trader's contracts are worth as much, or
-less than one base unit of USDC less, because the curve rounds up. -/
-theorem fillBuy_covered {x y yEnd stock q mark spread : UInt64} {f : Fill}
-    (h : fillBuy x y yEnd stock q mark spread s = .ok f s') (hspread : 10 ^ 4 + spread.toNat < 2 ^ 64) :
-    x.toNat ≤ f.after.x.toNat ∧ (f.after.x.toNat - x.toNat) * 10 ^ 6 < q.toNat * f.fair.toNat + 10 ^ 6 := by
-  have hfair := (fillBuy_price h hspread).2.1
-  obtain ⟨n, hn, hbuy, _⟩ := fillBuy_ok h hspread
+/- What the vault pays the curve for its coins is covered by every price that is not below their average: at that price the trader's
+contracts are worth as much, or less than one lamport less, because the curve rounds up. -/
+theorem coverBuy_covered {x y yEnd stock q : UInt64} {c : Cover} (h : coverBuy x y yEnd stock q s = .ok c s') {fair : Nat}
+    (hfair : c.average.toNat ≤ fair) :
+    x.toNat ≤ c.after.x.toNat ∧ (c.after.x.toNat - x.toNat) * 10 ^ 6 < q.toNat * fair + 10 ^ 6 := by
+  have h1 := Nat.le_trans (coverBuy_average h) (Nat.mul_le_mul_right _ hfair)
+  obtain ⟨n, hn, hbuy, _⟩ := coverBuy_ok h
   obtain ⟨hlt, hx, hy, _, _⟩ := buyCoins_ok hbuy
-  rw [hy] at hfair
+  rw [hy] at h1
   rw [hx, Nat.add_sub_cancel_left]
-  exact ⟨Nat.le_add_right _ _, cost_lt (by omega) (by omega) hfair⟩
+  exact ⟨Nat.le_add_right _ _, cost_lt (by omega) (by omega) h1⟩
 
 /- The vault's trade never takes the last coin for sale (I4), no coin appears or disappears in it, and the product of the
 reserves does not fall (I3). -/
-theorem fillBuy_curve {x y yEnd stock q mark spread : UInt64} {f : Fill}
-    (h : fillBuy x y yEnd stock q mark spread s = .ok f s') (hspread : 10 ^ 4 + spread.toNat < 2 ^ 64) :
-    (yEnd.toNat < y.toNat → yEnd.toNat < f.after.y.toNat) ∧
-    f.after.y.toNat + f.after.stock.toNat = y.toNat + stock.toNat ∧
-    x.toNat * y.toNat ≤ f.after.x.toNat * f.after.y.toNat := by
-  obtain ⟨n, hn, hbuy, _⟩ := fillBuy_ok h hspread
+theorem coverBuy_curve {x y yEnd stock q : UInt64} {c : Cover} (h : coverBuy x y yEnd stock q s = .ok c s') :
+    (yEnd.toNat < y.toNat → yEnd.toNat < c.after.y.toNat) ∧
+    c.after.y.toNat + c.after.stock.toNat = y.toNat + stock.toNat ∧
+    x.toNat * y.toNat ≤ c.after.x.toNat * c.after.y.toNat := by
+  obtain ⟨n, hn, hbuy, _⟩ := coverBuy_ok h
   obtain ⟨hlt, hx, hy, hstock, _⟩ := buyCoins_ok hbuy
   rw [hx, hy, hstock]
   exact ⟨by omega, by omega, product_after_out _ _ _ _ hlt rfl⟩
 
-/- A trader who sells `q` contracts gets the smaller of the mark and the average price of the coins, rounded down, less the
-spread. The vault sells the coins that belong to the contracts, or all it has. -/
-theorem fillSell_ok {x y stock q mark spread : UInt64} {f : Fill}
-    (h : fillSell x y stock q mark spread s = .ok f s') (hspread : spread.toNat ≤ 10 ^ 4) :
+/- A trader sells `q` contracts. The vault sells the coins that belong to them, or all it has. `average` is their average price on the
+curve, rounded down. -/
+theorem coverSell_ok {x y stock q : UInt64} {c : Cover} (h : coverSell x y stock q s = .ok c s') :
     ∃ n : UInt64, n.toNat = q.toNat * 10 ^ 4 ∧
-      sellCoins x y stock n s = .ok f.after s ∧
-      f.after.y.toNat = y.toNat + min (q.toNat * 10 ^ 4) stock.toNat ∧
-      f.fair.toNat = min mark.toNat (x.toNat * 10 ^ 10 / f.after.y.toNat) ∧
-      f.price.toNat = f.fair.toNat * (10 ^ 4 - spread.toNat) / 10 ^ 4 ∧
-      0 < f.price.toNat ∧ q.toNat * 10 ^ 4 < 2 ^ 64 ∧ s' = s := by
-  unfold fillSell at h
+      sellCoins x y stock n s = .ok c.after s ∧
+      c.after.y.toNat = y.toNat + min (q.toNat * 10 ^ 4) stock.toNat ∧
+      c.average.toNat = x.toNat * 10 ^ 10 / c.after.y.toNat ∧ q.toNat * 10 ^ 4 < 2 ^ 64 ∧ s' = s := by
+  unfold coverSell at h
   obtain ⟨want, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hwant, hfit, rfl⟩ := checkedMul64_ok h1
   rw [ten4] at hwant hfit
@@ -341,31 +375,17 @@ theorem fillSell_ok {x y stock q mark spread : UInt64} {f : Fill}
   obtain ⟨average, s3, h3, k3⟩ := bind_ok k2
   obtain ⟨_, haverage, rfl⟩ := fl_ok h3
   rw [ten10] at haverage
-  obtain ⟨p, s4, h4, k4⟩ := bind_ok k3
-  obtain ⟨_, hp, rfl⟩ := fl_ok h4
-  rw [show (10000 - spread).toNat = 10 ^ 4 - spread.toNat from sub_toNat hspread, ten4] at hp
-  obtain ⟨_, s5, h5, k5⟩ := bind_ok k4
-  obtain ⟨hpos, rfl⟩ := require_ok h5
-  obtain ⟨rfl, rfl⟩ := pure_ok k5
-  refine ⟨want, hwant, h2, hy, ?_, hp, lt_toNat.mp (of_decide_eq_true hpos), hfit, rfl⟩
-  show (lesser mark average).toNat = _
-  rw [lesser_toNat, haverage]
+  obtain ⟨rfl, rfl⟩ := pure_ok k3
+  exact ⟨want, hwant, h2, hy, haverage, hfit, rfl⟩
 
-/- A trader who sells gets something, but never more than the mark, nor more than the average price of the coins that the
-vault sells for him. The spread is taken off. -/
-theorem fillSell_price {x y stock q mark spread : UInt64} {f : Fill}
-    (h : fillSell x y stock q mark spread s = .ok f s') (hspread : spread.toNat ≤ 10 ^ 4) :
-    0 < f.price.toNat ∧ f.price.toNat ≤ f.fair.toNat ∧ f.fair.toNat ≤ mark.toNat ∧
-    f.fair.toNat * f.after.y.toNat ≤ x.toNat * 10 ^ 10 := by
-  obtain ⟨n, _, _, _, hfair, hprice, hpos, _⟩ := fillSell_ok h hspread
-  refine ⟨hpos, ?_, by rw [hfair]; exact Nat.min_le_left _ _, ?_⟩
-  · rw [hprice]
-    exact Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact Nat.mul_le_mul_right _ (Nat.sub_le _ _))
-  · refine Nat.le_trans (Nat.mul_le_mul_right _ ?_) (Nat.div_mul_le_self _ f.after.y.toNat)
-    rw [hfair]
-    exact Nat.min_le_right _ _
+/- This average is not above the exact one. -/
+theorem coverSell_average {x y stock q : UInt64} {c : Cover} (h : coverSell x y stock q s = .ok c s') :
+    c.average.toNat * c.after.y.toNat ≤ x.toNat * 10 ^ 10 := by
+  obtain ⟨n, _, _, _, haverage, _⟩ := coverSell_ok h
+  rw [haverage]
+  exact Nat.div_mul_le_self _ _
 
-/- `n` coins bring their share of `x` out of `d`, rounded down. That is less than one base unit less than they are worth at a
+/- `n` coins bring their share of `x` out of `d`, rounded down. That is less than one lamport less than they are worth at a
 price that is not above their average. -/
 private theorem gain_gt {x n d fair : Nat} (hd : 0 < d) (hfair : fair * d ≤ x * 10 ^ 10) :
     n * fair < (x * n / d + 1) * 10 ^ 10 := by
@@ -378,24 +398,24 @@ private theorem gain_gt {x n d fair : Nat} (hd : 0 < d) (hfair : fair * d ≤ x 
   rw [Nat.mul_right_comm (x * n / d + 1)]
   omega
 
-/- What the vault gives for its coins is covered: they bring what they are worth at the fair price, or less than one base
-unit of USDC less, because the curve rounds down. If the vault has the coins of all `q` contracts, the same is true of the
-contracts. -/
-theorem fillSell_covered {x y stock q mark spread : UInt64} {f : Fill}
-    (h : fillSell x y stock q mark spread s = .ok f s') (hspread : spread.toNat ≤ 10 ^ 4) :
-    f.after.x.toNat ≤ x.toNat ∧
-    (f.after.y.toNat - y.toNat) * f.fair.toNat < (x.toNat - f.after.x.toNat + 1) * 10 ^ 10 ∧
-    (q.toNat * 10 ^ 4 ≤ stock.toNat → q.toNat * f.fair.toNat < (x.toNat - f.after.x.toNat + 1) * 10 ^ 6) := by
-  have hfair := (fillSell_price h hspread).2.2.2
-  obtain ⟨n, hn, hsell, hafter, _⟩ := fillSell_ok h hspread
+/- What the vault gives for its coins is covered by every price that is not above their average: they bring what they are worth at that
+price, or less than one lamport less, because the curve rounds down. If the vault has the coins of all `q` contracts, the same is
+true of the contracts. -/
+theorem coverSell_covered {x y stock q : UInt64} {c : Cover} (h : coverSell x y stock q s = .ok c s') {fair : Nat}
+    (hfair : fair ≤ c.average.toNat) :
+    c.after.x.toNat ≤ x.toNat ∧
+    (c.after.y.toNat - y.toNat) * fair < (x.toNat - c.after.x.toNat + 1) * 10 ^ 10 ∧
+    (q.toNat * 10 ^ 4 ≤ stock.toNat → q.toNat * fair < (x.toNat - c.after.x.toNat + 1) * 10 ^ 6) := by
+  have h1 := Nat.le_trans (Nat.mul_le_mul_right _ hfair) (coverSell_average h)
+  obtain ⟨n, hn, hsell, hafter, _⟩ := coverSell_ok h
   obtain ⟨hd, hx, _, _, _⟩ := sellCoins_ok hsell
   rw [hn] at hd hx
   generalize hm : min (q.toNat * 10 ^ 4) stock.toNat = m at hd hx hafter
-  rw [hafter] at hfair ⊢
-  have e : x.toNat - f.after.x.toNat = x.toNat * m / (y.toNat + m) := by
+  rw [hafter] at h1 ⊢
+  have e : x.toNat - c.after.x.toNat = x.toNat * m / (y.toNat + m) := by
     rw [hx]
     exact Nat.sub_sub_self (product_after_in _ _ _ _ rfl hd).2
-  have hgain := gain_gt (n := m) hd hfair
+  have hgain := gain_gt (n := m) hd h1
   rw [e, Nat.add_sub_cancel_left]
   refine ⟨by rw [hx]; exact Nat.sub_le _ _, hgain, fun hq => ?_⟩
   rw [← hm, Nat.min_eq_left hq, Nat.mul_right_comm] at hgain
@@ -404,21 +424,227 @@ theorem fillSell_covered {x y stock q mark spread : UInt64} {f : Fill}
 
 /- In the vault's trade the curve only gets more coins for sale (I4), no coin appears or disappears, and the product of the
 reserves does not fall (I3). -/
-theorem fillSell_curve {x y stock q mark spread : UInt64} {f : Fill}
-    (h : fillSell x y stock q mark spread s = .ok f s') (hspread : spread.toNat ≤ 10 ^ 4) :
-    y.toNat ≤ f.after.y.toNat ∧ f.after.y.toNat + f.after.stock.toNat = y.toNat + stock.toNat ∧
-    x.toNat * y.toNat ≤ f.after.x.toNat * f.after.y.toNat := by
-  obtain ⟨n, _, hsell, _⟩ := fillSell_ok h hspread
+theorem coverSell_curve {x y stock q : UInt64} {c : Cover} (h : coverSell x y stock q s = .ok c s') :
+    y.toNat ≤ c.after.y.toNat ∧ c.after.y.toNat + c.after.stock.toNat = y.toNat + stock.toNat ∧
+    x.toNat * y.toNat ≤ c.after.x.toNat * c.after.y.toNat := by
+  obtain ⟨n, _, hsell, _⟩ := coverSell_ok h
   obtain ⟨hd, hx, hy, hstock, _⟩ := sellCoins_ok hsell
   rw [hx, hy, hstock]
   exact ⟨by omega, by omega, (product_after_in _ _ _ _ rfl hd).1⟩
 
-/-! ## 4. The two sides of the vault
+/- A buyer who takes more than the net shorts of the users from the vault, or all of them, pays an average that is not below the exit
+price: the vault buys all the coins back that it sold for them, and maybe more. `hcoins` says that the curve has the coins for them. -/
+theorem coverBuy_exit {x y yEnd stock q : UInt64} {c : Cover} (h : coverBuy x y yEnd stock q s = .ok c s') {netShort : Nat}
+    (hcoins : netShort * 10 ^ 4 < y.toNat - yEnd.toNat) (hx : 0 < x.toNat) (hq : netShort ≤ q.toNat) (netLong : Nat) :
+    exitAt x.toNat y.toNat netLong netShort ≤ c.average.toNat := by
+  have h1 := coverBuy_average h
+  obtain ⟨n, hn, hbuy, _⟩ := coverBuy_ok h
+  obtain ⟨hlt, _, hy, _, _⟩ := buyCoins_ok hbuy
+  have hpos : 0 < c.after.y.toNat := by omega
+  have hone : 1 ≤ c.average.toNat := by
+    refine Nat.pos_of_ne_zero fun h0 => ?_
+    rw [h0, Nat.zero_mul] at h1
+    omega
+  have h2 : priceAt x.toNat (y.toNat + netLong * 10 ^ 4 - netShort * 10 ^ 4) ≤ priceAt x.toNat c.after.y.toNat :=
+    priceAt_mono _ (by omega)
+  refine Nat.le_trans h2 ?_
+  have h3 : x.toNat * 10 ^ 10 / c.after.y.toNat ≤ c.average.toNat :=
+    Nat.div_le_of_le_mul (by rw [Nat.mul_comm c.after.y.toNat]; exact h1)
+  unfold priceAt
+  rw [ite_eq_right (Nat.ne_of_gt hpos)]
+  exact Nat.le_trans (Nat.min_le_right _ _) (Nat.max_le.mpr ⟨hone, h3⟩)
+
+/- A seller who takes more than the net longs of the users from the vault, or all of them, gets an average that is not above the exit
+price. `hstock` says that the vault has the coins for them, and `hcap` that the exit price is not at its upper end. -/
+theorem coverSell_exit {x y stock q : UInt64} {c : Cover} (h : coverSell x y stock q s = .ok c s') {netLong netShort : Nat}
+    (hstock : netLong * 10 ^ 4 ≤ stock.toNat) (hq : netLong ≤ q.toNat)
+    (hcap : exitAt x.toNat y.toNat netLong netShort < 10 ^ 12) :
+    c.average.toNat ≤ exitAt x.toNat y.toNat netLong netShort := by
+  obtain ⟨n, _, _, hy, haverage, _⟩ := coverSell_ok h
+  unfold exitAt priceAt at hcap ⊢
+  split at hcap
+  · omega
+  · rename_i h0
+    have hle : x.toNat * 10 ^ 10 / c.after.y.toNat ≤ x.toNat * 10 ^ 10 / (y.toNat + netLong * 10 ^ 4 - netShort * 10 ^ 4) :=
+      Nat.div_le_div_left (by omega) (by omega)
+    rw [ite_eq_right h0, haverage]
+    generalize x.toNat * 10 ^ 10 / (y.toNat + netLong * 10 ^ 4 - netShort * 10 ^ 4) = p at hcap hle ⊢
+    exact Nat.le_min.mpr ⟨by omega, Nat.le_trans hle (Nat.le_max_right _ _)⟩
+
+/-! ## 4. The fair price
+
+`band` is the difference between the two margins of the tier. Core asks for no more margin than before if the price of a fill is not
+further than `band` bps from the mark. Neither the sum of `band` or of four steps with 10 ^ 4 nor the difference wraps, because a tier has
+an `im` of at most 10 ^ 4 and a step of at most 1000. -/
+
+/- A buyer pays the largest of three prices: the average of the coins, the average times what the mark is above the exit price, and
+the lowest price of the band. Each is rounded up. -/
+theorem fairBuy_ok {average mark exit band fair : UInt64} (h : fairBuy average mark exit band s = .ok fair s')
+    (hband : band.toNat ≤ 10 ^ 4) :
+    0 < exit.toNat ∧
+    fair.toNat = max (max average.toNat ((average.toNat * mark.toNat + exit.toNat - 1) / exit.toNat))
+      ((mark.toNat * (10 ^ 4 - band.toNat) + 10 ^ 4 - 1) / 10 ^ 4) ∧ s' = s := by
+  unfold fairBuy at h
+  obtain ⟨late, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨hexit, hlate, rfl⟩ := cl_ok h1
+  obtain ⟨least, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨_, hleast, rfl⟩ := cl_ok h2
+  obtain ⟨rfl, rfl⟩ := pure_ok k2
+  rw [show (10000 - band).toNat = 10 ^ 4 - band.toNat from sub_toNat hband, ten4] at hleast
+  rw [larger_toNat, larger_toNat, hlate, hleast]
+  exact ⟨hexit, rfl, rfl⟩
+
+/- So nobody who buys pays less than the average of the coins that the vault buys for him. While the mark is still above the exit price he
+pays as much more than the average as the mark is above the exit price. And he never pays less than the mark less the band. -/
+theorem fairBuy_price {average mark exit band fair : UInt64} (h : fairBuy average mark exit band s = .ok fair s')
+    (hband : band.toNat ≤ 10 ^ 4) :
+    average.toNat ≤ fair.toNat ∧ average.toNat * mark.toNat ≤ fair.toNat * exit.toNat ∧
+    mark.toNat * (10 ^ 4 - band.toNat) ≤ fair.toNat * 10 ^ 4 := by
+  obtain ⟨hexit, hfair, _⟩ := fairBuy_ok h hband
+  have h1 := (ceil_bounds (average.toNat * mark.toNat) exit.toNat hexit).1
+  have h2 := (ceil_bounds (mark.toNat * (10 ^ 4 - band.toNat)) (10 ^ 4) (by decide)).1
+  generalize (average.toNat * mark.toNat + exit.toNat - 1) / exit.toNat = late at h1 hfair
+  generalize (mark.toNat * (10 ^ 4 - band.toNat) + 10 ^ 4 - 1) / 10 ^ 4 = least at h2 hfair
+  exact ⟨by omega, Nat.le_trans h1 (Nat.mul_le_mul_right _ (by omega)), Nat.le_trans h2 (Nat.mul_le_mul_right _ (by omega))⟩
+
+/- A seller gets the smallest of three prices: the average of the coins, the average times what the mark is below the exit price, and
+the highest price of the band. Each is rounded down. -/
+theorem fairSell_ok {average mark exit band fair : UInt64} (h : fairSell average mark exit band s = .ok fair s')
+    (hband : band.toNat ≤ 10 ^ 4) :
+    0 < exit.toNat ∧
+    fair.toNat = min (min average.toNat (average.toNat * mark.toNat / exit.toNat))
+      (mark.toNat * (10 ^ 4 + band.toNat) / 10 ^ 4) ∧ s' = s := by
+  unfold fairSell at h
+  obtain ⟨late, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨hexit, hlate, rfl⟩ := fl_ok h1
+  obtain ⟨most, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨_, hmost, rfl⟩ := fl_ok h2
+  obtain ⟨rfl, rfl⟩ := pure_ok k2
+  rw [show (10000 + band).toNat = 10 ^ 4 + band.toNat from add_toNat (show 10 ^ 4 + band.toNat < 2 ^ 64 by omega), ten4] at hmost
+  rw [lesser_toNat, lesser_toNat, hlate, hmost]
+  exact ⟨hexit, rfl, rfl⟩
+
+/- So nobody who sells gets more than the average of the coins that the vault sells for him. While the mark is still below the exit price
+he gets as much less than the average as the mark is below the exit price. And he never gets more than the mark and the band. -/
+theorem fairSell_price {average mark exit band fair : UInt64} (h : fairSell average mark exit band s = .ok fair s')
+    (hband : band.toNat ≤ 10 ^ 4) :
+    fair.toNat ≤ average.toNat ∧ fair.toNat * exit.toNat ≤ average.toNat * mark.toNat ∧
+    fair.toNat * 10 ^ 4 ≤ mark.toNat * (10 ^ 4 + band.toNat) := by
+  obtain ⟨_, hfair, _⟩ := fairSell_ok h hband
+  have h1 := Nat.div_mul_le_self (average.toNat * mark.toNat) exit.toNat
+  have h2 := Nat.div_mul_le_self (mark.toNat * (10 ^ 4 + band.toNat)) (10 ^ 4)
+  generalize average.toNat * mark.toNat / exit.toNat = late at h1 hfair
+  generalize mark.toNat * (10 ^ 4 + band.toNat) / 10 ^ 4 = most at h2 hfair
+  exact ⟨by omega, Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) h1, Nat.le_trans (Nat.mul_le_mul_right _ (by omega)) h2⟩
+
+/- What `q` contracts at a price inside the band cost the vault at once is never more than the maintenance margin of these contracts.
+`better` is what the price is better for the trader than the mark, and a tier has a band of at most `mm` bps (`tierOk_ok`). -/
+theorem band_margin {q mark better band mm : Nat} (h : better * 10 ^ 4 ≤ mark * band) (hband : band ≤ mm) :
+    worth q better ≤ margin q mark mm := by
+  by_cases hq : q = 0
+  · rw [hq]
+    unfold worth
+    rw [Nat.zero_mul]
+    exact Nat.zero_le _
+  have h1 : q * better * 10 ^ 4 ≤ q * mark * mm := by
+    rw [Nat.mul_assoc, Nat.mul_assoc]
+    exact Nat.mul_le_mul_left _ (Nat.le_trans h (Nat.mul_le_mul_left _ hband))
+  have h2 : q * mark ≤ worth q mark * 10 ^ 6 := worth_le.mp (Nat.le_refl _)
+  have h3 : q * better * 10 ^ 4 ≤ worth q mark * mm * 10 ^ 6 := by
+    rw [Nat.mul_right_comm (worth q mark)]
+    exact Nat.le_trans h1 (Nat.mul_le_mul_right mm h2)
+  have h4 := Nat.mul_le_mul_left (worth q mark) (Nat.le_add_right mm 20)
+  unfold margin
+  rw [ite_eq_right hq]
+  refine Nat.le_trans (worth_le.mpr ?_) (Nat.le_max_right _ _)
+  generalize worth q mark * mm = a at h3 h4
+  generalize worth q mark * (mm + 20) = b at h4 ⊢
+  omega
+
+/- The vault pays for a fair price that is better for the trader than the mark only if it has the money in Core (`spare`). If it has not,
+the trader gets the mark. -/
+theorem payable_ok {q better most mark spare fair : UInt64} (h : payable q better most mark spare s = .ok fair s') :
+    fair.toNat = (if spare.toNat < worth q.toNat better.toNat then mark.toNat else most.toNat) ∧ s' = s := by
+  unfold payable at h
+  obtain ⟨cost, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨hcost, rfl⟩ := value_ok h1
+  obtain ⟨rfl, rfl⟩ := pure_ok k1
+  refine ⟨?_, rfl⟩
+  rw [← hcost]
+  by_cases hc : spare < cost
+  · rw [ite_eq_left hc, ite_eq_left (lt_toNat.mp hc)]
+  · rw [ite_eq_right hc, ite_eq_right (mt lt_toNat.mpr hc)]
+
+/- Nothing is worth nothing. -/
+private theorem worth_zero (q : Nat) : worth q 0 = 0 := by
+  unfold worth
+  rw [Nat.mul_zero]
+
+/- For a buyer that is only ever a higher price, and what the vault pays at once is not more than it has to spare. -/
+theorem payable_buy {q least mark spare fair : UInt64} (h : payable q (minus mark least) least mark spare s = .ok fair s') :
+    least.toNat ≤ fair.toNat ∧ worth q.toNat (mark.toNat - fair.toNat) ≤ spare.toNat ∧ s' = s := by
+  obtain ⟨hfair, hs⟩ := payable_ok h
+  rw [minus_toNat] at hfair
+  split at hfair <;> rename_i hc
+  · rw [hfair, Nat.sub_self, worth_zero]
+    refine ⟨?_, Nat.zero_le _, hs⟩
+    refine Nat.le_of_not_lt fun hn => ?_
+    rw [Nat.sub_eq_zero_of_le (Nat.le_of_lt hn), worth_zero] at hc
+    omega
+  · rw [hfair]
+    exact ⟨Nat.le_refl _, Nat.not_lt.mp hc, hs⟩
+
+/- For a seller it is only ever a lower price, and the same is true of what the vault pays. -/
+theorem payable_sell {q most mark spare fair : UInt64} (h : payable q (minus most mark) most mark spare s = .ok fair s') :
+    fair.toNat ≤ most.toNat ∧ worth q.toNat (fair.toNat - mark.toNat) ≤ spare.toNat ∧ s' = s := by
+  obtain ⟨hfair, hs⟩ := payable_ok h
+  rw [minus_toNat] at hfair
+  split at hfair <;> rename_i hc
+  · rw [hfair, Nat.sub_self, worth_zero]
+    refine ⟨?_, Nat.zero_le _, hs⟩
+    refine Nat.le_of_not_lt fun hn => ?_
+    rw [Nat.sub_eq_zero_of_le (Nat.le_of_lt hn), worth_zero] at hc
+    omega
+  · rw [hfair]
+    exact ⟨Nat.le_refl _, Nat.not_lt.mp hc, hs⟩
+
+/- A mark is too far off for a new position exactly if it is more than four steps, rounded down, on the wrong side of the exit price: above
+it for a buyer, and below it for a seller. -/
+theorem tooFar_ok {mark exit step buys far : UInt64} (h : tooFar mark exit step buys s = .ok far s')
+    (hstep : step.toNat ≤ 1000) :
+    (far = 0 ↔ if buys = 1 then mark.toNat ≤ exit.toNat * (10 ^ 4 + 4 * step.toNat) / 10 ^ 4
+      else exit.toNat ≤ mark.toNat * (10 ^ 4 + 4 * step.toNat) / 10 ^ 4) ∧ s' = s := by
+  have h4 : (4 * step).toNat = 4 * step.toNat := mul_toNat (show 4 * step.toNat < 2 ^ 64 by omega)
+  have hsum : (10000 + 4 * step).toNat = 10 ^ 4 + 4 * step.toNat := by
+    rw [← h4]
+    exact add_toNat (show 10 ^ 4 + (4 * step).toNat < 2 ^ 64 by omega)
+  have hone : ¬ (1 : UInt64) = 0 := by decide
+  unfold tooFar at h
+  obtain ⟨most, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨_, hmost, rfl⟩ := fl_ok h1
+  obtain ⟨rfl, rfl⟩ := pure_ok k1
+  rw [hsum, ten4] at hmost
+  refine ⟨?_, rfl⟩
+  by_cases hb : buys = 1
+  · have hb' := beq_iff_eq.mpr hb
+    rw [ite_eq_left hb'] at hmost
+    rw [ite_eq_left hb', ite_eq_left hb, ← hmost]
+    split <;> rename_i hc <;> rw [lt_toNat] at hc
+    · exact ⟨fun hn => absurd hn hone, fun hn => absurd hc (Nat.not_lt.mpr hn)⟩
+    · exact ⟨fun _ => Nat.not_lt.mp hc, fun _ => rfl⟩
+  · have hb' := mt beq_iff_eq.mp hb
+    rw [ite_eq_right hb'] at hmost
+    rw [ite_eq_right hb', ite_eq_right hb, ← hmost]
+    split <;> rename_i hc <;> rw [lt_toNat] at hc
+    · exact ⟨fun hn => absurd hn hone, fun hn => absurd hc (Nat.not_lt.mpr hn)⟩
+    · exact ⟨fun _ => Nat.not_lt.mp hc, fun _ => rfl⟩
+
+/-! ## 5. The two sides of the vault
 
 `own` is the side that grows by a fill of `q` contracts, and `other` the opposite one. When a trader buys, `own` is net long
 and `other` is net short. When he sells, it is the other way round.
 
-The only sum is `own + q`. It does not wrap: `fillBuy_ok` and `fillSell_ok` say that `q` is below 2 ^ 64 / 10 ^ 4, and Core has
+The only sum is `own + q`. It does not wrap: `coverBuy_ok` and `coverSell_ok` say that `q` is below 2 ^ 64 / 10 ^ 4, and Core has
 no position of more than 10 ^ 13 contracts. -/
 
 /- A fill first uses up the opposite side of the vault, and only the rest is added to the other one. -/

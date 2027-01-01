@@ -17,30 +17,29 @@ open LeanSVM.CPI Kit
 
 /-! ## Accounts -/
 
-/- The account at place `i`. The list has room for 16, and the mask shows the compiler that no place is outside. -/
-@[inline] def account (accs : Ptr) (i : UInt64) : SolanaM AccountView := rawLoadU64 (accs + (i &&& 15) * 8)
+/- The account at place `i`. The list has room for 32, and the mask shows the compiler that no place is outside. -/
+@[inline] def account (accs : Ptr) (i : UInt64) : SolanaM AccountView := rawLoadU64 (accs + (i &&& 31) * 8)
 
-/- Puts the account at `cur` into place `i` if there are more than `i`, and returns where the next one starts. An account
-that was passed twice is refused: its second entry is only a mark. -/
-@[inline] def loadAccount (accs cur n i : UInt64) : SolanaM Ptr := do
-  if i < n then
+theorem one_less (n : UInt64) (h : ¬n = 0) : (n - 1).toNat < n.toNat := by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < n.toNat := by
+    have hne : n.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+/- Puts the next `n` accounts, the first of which is at `cur`, into the list from place `i` on. An account that was passed twice is
+refused: its second entry is only a mark. -/
+def loadAccounts (accs cur i n : UInt64) : SolanaM Unit := do
+  if h : n = 0 then return ()
+  else
     AccountView.requireNonDup cur E.call
-    rawStoreU64 (accs + i * 8) cur
-    AccountView.nextCursor cur
-  else return cur
-
-/- The list of accounts. The first one is at `first`, and there are at most 10. -/
-@[inline] def loadAccounts (accs first n : UInt64) : SolanaM Unit := do
-  let a ← loadAccount accs first n 0
-  let a ← loadAccount accs a n 1
-  let a ← loadAccount accs a n 2
-  let a ← loadAccount accs a n 3
-  let a ← loadAccount accs a n 4
-  let a ← loadAccount accs a n 5
-  let a ← loadAccount accs a n 6
-  let a ← loadAccount accs a n 7
-  let a ← loadAccount accs a n 8
-  let _ ← loadAccount accs a n 9
+    rawStoreU64 (accs + (i &&& 31) * 8) cur
+    let next ← AccountView.nextCursor cur
+    loadAccounts accs next (i + 1) (n - 1)
+termination_by n.toNat
+decreasing_by exact one_less n h
 
 /- Copies `n` words of 8 bytes. -/
 def copyWords (dst src n : UInt64) : SolanaM Unit := do
@@ -50,15 +49,7 @@ def copyWords (dst src n : UInt64) : SolanaM Unit := do
     rawStoreU64 dst v
     copyWords (dst + 8) (src + 8) (n - 1)
 termination_by n.toNat
-decreasing_by
-  have h1 : (1 : UInt64).toNat = 1 := rfl
-  have hpos : 0 < n.toNat := by
-    have hne : n.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
-    omega
-  change (n - 1).toNat < n.toNat
-  rw [UInt64.toNat_sub_of_le, h1]
-  · omega
-  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+decreasing_by exact one_less n h
 
 /- 32 bytes of 0. -/
 @[inline] def zeroKey (p : Ptr) : SolanaM Unit := do
@@ -101,6 +92,12 @@ decreasing_by
   storeU64 d Coin.x c.x
   storeU64 d Coin.y c.y
   storeU64 d Coin.stock c.stock
+
+/- Of what the vault earns with a trade (`ours`), half goes into the fund for the market's buffer, and a quarter into `relief`, which
+pays for closings that Core's band would stop. -/
+@[noinline] def addFund (d ours : UInt64) : SolanaM Unit := do
+  storeU64 d Coin.fund (← checkedAdd64 (← loadU64 d Coin.fund) (ours / 2))
+  storeU64 d Coin.relief (← checkedAdd64 (← loadU64 d Coin.relief) (ours / 4))
 
 /- The data of the config account. -/
 @[noinline] def configData (acc : AccountView) (prog : Ptr) : SolanaM Ptr := do
@@ -272,18 +269,25 @@ the rent, so nobody can block it. The bump goes into the address. -/
 @[inline] def putCoin (list d : Ptr) : SolanaM Unit := do
   putAddress list 0 tagCoin (d + Coin.mint) 0 (← loadU64 d Coin.bump)
 
-/- SPL Token's TransferChecked. `list` has the places of source, mint, destination and authority. If `d` is not 0, it is the
-data of the coin account, which is the authority. USDC and every coin have 6 decimals. -/
-@[noinline] def transfer (accs token list amount : UInt64) (d : Ptr) : SolanaM Unit := do
+/- SPL Token's TransferChecked. `list` has the places of source, mint, destination and authority. If the authority is an address of this
+program, `signer` describes it, and else it is 0. Coins have 6 decimals and SOL has 9. -/
+@[noinline] def transfer (accs token list amount decimals : UInt64) (signer : Ptr) : SolanaM Unit := do
   let data ← room
   storeU8 data 0 12
   storeU64 data 1 amount
-  storeU8 data 9 6
-  if d == 0 then call accs (shape token 4 10 0) list data 0
-  else
-    let signer ← stackAlloc 64
-    putCoin signer d
-    call accs (shape token 4 10 1) list data signer
+  storeU8 data 9 decimals.toUInt8
+  call accs (shape token 4 10 (if signer == 0 then 0 else 1)) list data signer
+
+/- SOL from the coin's vault to a wallet: SPL Token's UnwrapLamports. `list` has the places of the vault, the wallet and the coin account,
+and `d` is the data of the latter. -/
+@[noinline] def paySol (accs token list amount : UInt64) (d : Ptr) : SolanaM Unit := do
+  let data ← room
+  storeU8 data 0 45
+  storeU8 data 1 1
+  storeU64 data 2 amount
+  let signer ← stackAlloc 64
+  putCoin signer d
+  call accs (shape token 3 10 1) list data signer
 
 @[inline] def tokensIn (acc : AccountView) : SolanaM UInt64 := AccountView.readDataU64 acc tokenAmount
 

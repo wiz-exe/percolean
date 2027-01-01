@@ -1,6 +1,6 @@
 """What a keeper does (SPEC 9), and the end of a market, as functions on a World.
 
-    follow(w, mint)                            pushes prices until the mark is at the curve, and collects what losers owe
+    follow(w, mint)                            pushes prices until the mark is at the exit price, and collects what losers owe
     liquidate(w, keeper, portfolio, mint)      takes a position over and closes it against the vault, in one transaction
     settle(w, portfolio)                       op 10, or op 12 if a position is broke
     end(w, mint, after)                        a market in wind-down to its last account; calls after(step) behind every step
@@ -65,15 +65,15 @@ def collect(w: World, mint: Pubkey) -> None:
 
 
 def follow(w: World, mint: Pubkey, done: Callable[[], bool] | None = None, back: int = 0) -> int:
-    """A price every second slot, until `done` or until the mark is within a thousandth of the curve. Returns how many."""
+    """A price every second slot, until `done` or until the mark is within a thousandth of the exit price. Returns how many."""
     for n in range(400):
         if done and done():
             return n
         w.next(2)
         if late(w, mint) * 2_000 > w.coin(mint).x:
             collect(w, mint)
-        price, curve, *_ = w.tend(mint, back).of(Event.PRICE)[0]
-        if not done and abs(price - curve) * 1000 <= curve:
+        reply, goal = w.tend(mint, back), w.coin(mint).exit()
+        if not done and abs(reply.of(Event.PRICE)[0][0] - goal) * 1000 <= goal:
             return n + 1
     raise AssertionError("400 prices, and still not there")
 
@@ -233,7 +233,7 @@ class Watched(World):
 
     def try_send(self, instructions: Sequence[Instruction], signers: Sequence[Keypair]) -> Reply:
         mint = self._tended(instructions)
-        before = (self.coin(mint), self.tokens(self.places(mint).usdc_vault)) if mint else None
+        before = (self.coin(mint), self.tokens(self.places(mint).sol_vault)) if mint else None
         reply = super().try_send(instructions, signers)
         if reply.error is None:
             for name, units in self._runs(instructions, reply.logs):
@@ -270,19 +270,23 @@ class Watched(World):
         place = self.maker(mint).in_market(p.market) if self.data(p.maker) else None
         held = c.signed_contracts(place, market)
         assert place is None or place.place == 0, "the vault's place"
-        assert (coin.net_long, coin.net_short) == (max(0, -held), max(0, held)), f"I5: {coin.net_long} {coin.net_short} {held}"
-        assert coin.longs == max(0, market.oiLong - coin.net_short), "I5: longs"
-        assert coin.shorts == max(0, market.oiShort - coin.net_long), "I5: shorts"
+        net_short = held if held > 0 and market.status == Status.ACTIVE else 0  # no matter any more when the market has ended
+        assert (coin.net_long, coin.net_short) == (max(0, -held), net_short), f"I5: {coin.net_long} {coin.net_short} {held}"
+        assert coin.longs == max(0, market.oiLong - max(0, held)), "I5: longs"
+        assert coin.shorts == max(0, market.oiShort - max(0, -held)), "I5: shorts"
         assert market.status != Status.ACTIVE or market.oiLong == market.oiShort, "Core's sides"
 
     def _reserve(self, mint: Pubkey, before: Coin, had: int) -> None:
-        coin, has = self.coin(mint), self.tokens(self.places(mint).usdc_vault)
+        coin, has = self.coin(mint), self.tokens(self.places(mint).sol_vault)
         if has >= had:
             return
-        # The payment is behind step 1, which may have sold coins, and in front of step 5.
-        sold = min(max(0, before.net_long - coin.net_long) * SU, before.stock)
-        x, y = before.x - before.x * sold // (before.y + sold), before.y + sold
+        # The payment is behind step 1, which may have sold coins or bought some back, and in front of step 5.
+        x, y, sold = before.x, before.y, min(max(0, before.net_long - coin.net_long) * SU, before.stock)
+        x, y = x - x * sold // (y + sold), y + sold
+        bought = before.back(max(0, before.net_short - coin.net_short))
+        x, y = x - -x * bought // (y - bought), y - bought
         claim = x * coin.others // (y + coin.others)
-        assert has - coin.owed >= claim * 3 // 4, f"I7: {has - coin.owed} of {claim}"
+        free = has - coin.owed - coin.aside
+        assert free >= claim * 3 // 4, f"I7: {free} of {claim}"
         if claim:
-            Watched.kept = min(self.kept, (has - coin.owed) / claim)
+            Watched.kept = min(self.kept, free / claim)

@@ -8,13 +8,16 @@ import Proofs.Program
 
 `Proofs.Vault` is about the arithmetic alone. This file is about the functions of `Pad.Vault` that read the accounts and decide:
 
-1. What has to stay in the coin's vault, what it can spare and what it lacks (I7).
-2. The next price is inside Core's step. A call with `back` = 1 gives none.
-3. What goes into Core is never more than the vault can spare, so I7 holds right after it.
+1. What has to stay in the coin's vault, what it can spare and what it lacks (I7). What waits for Raydium always stays.
+2. The next price goes towards the vault's exit price, at the pace of the tier and inside Core's step. A call with `back` = 1 gives none.
+3. What goes into Core is never more than the vault can spare, so I7 holds right after it. What goes into the market's buffer is no more
+   than the fund either, and the fund has exactly that much less.
 4. Whichever price Core gets, the vault can pay the move, and what I8 asks for at that price is still there.
 5. What comes back from Core leaves what I8 asks for.
-6. What comes back from the market's buffer leaves one and a half times of what it should have.
-7. The coin's numbers become Core's (I5, I6).
+6. While somebody has a position, what comes back from the market's buffer leaves one and a half times of what it should have. Whatever
+   comes back, the fund has exactly that much more. In the end the fund and `relief` are cut to their limits.
+7. The coin's numbers become Core's (I5, I6). For longs that ended there the vault sells coins on the curve, for shorts it buys coins back.
+   It pays no more for them than these contracts are worth at the last price that Core got. That never fails, and no coin gets lost (I1).
 
 A call to another program can change every account that it gets. So the theorems about payments say what is true right before
 the call, and how much is in it. What Core and the Token program do with it is outside of these proofs. -/
@@ -30,57 +33,66 @@ variable {s s' : SvmState}
 /- What the coin owes to its creator and to the protocol. -/
 def owed (s : SvmState) (d : UInt64) : Nat := num s d Coin.creatorOwed + num s d Coin.protocolOwed
 
-/- The USDC in the coin's own vault. That is the account at place 4 of the list. -/
+/- The SOL in the coin's own vault. That is the account at place 4 of the list. -/
 def inVault (s : SvmState) (accs : UInt64) : Nat :=
   (s.readU64 (s.readU64 (accs + 4 * 8) + (ABI.accDataOffset + tokenAmount))).toNat
 
 /- What the program reads there. -/
-private theorem inVault_ok {accs vault usdc : UInt64} {s1 s2 : SvmState} (h1 : account accs 4 s = .ok vault s1)
-    (h2 : tokensIn vault s1 = .ok usdc s2) : inVault s accs = usdc.toNat ∧ s2 = s := by
+private theorem inVault_ok {accs vault sol : UInt64} {s1 s2 : SvmState} (h1 : account accs 4 s = .ok vault s1)
+    (h2 : tokensIn vault s1 = .ok sol s2) : inVault s accs = sol.toNat ∧ s2 = s := by
   cases h1
   cases h2
   exact ⟨rfl, rfl⟩
 
-/- The claim: what everybody who holds coins would get if all of them sold now, with the numbers in the coin account. -/
+/- The claim: what everybody who holds coins would get if all of them sold now, with the numbers in the coin account. The coins that are
+kept for the coin's own pool (`lp`) and for the one on Raydium (`out`) are nobody's. -/
 theorem claimNow_ok {d claim : UInt64} (h : claimNow d s = .ok claim s') :
-    let others := 10 ^ 15 - (num s d Coin.y - num s d Coin.yEnd) - num s d Coin.lp - num s d Coin.stock
+    let others := 10 ^ 15 - (num s d Coin.y - num s d Coin.yEnd) - (num s d Coin.lp + num s d Coin.out) - num s d Coin.stock
     claim.toNat = num s d Coin.x * others / (num s d Coin.y + others) ∧ s' = s := by
   intro others
   unfold claimNow at h
-  obtain ⟨x, s1, h1, k1⟩ := bind_ok h
-  obtain ⟨hx, rfl⟩ := load_num h1
-  obtain ⟨y, s2, h2, k2⟩ := bind_ok k1
-  obtain ⟨hy, rfl⟩ := load_num h2
-  obtain ⟨yEnd, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨hyEnd, rfl⟩ := load_num h3
-  obtain ⟨lp, s4, h4, k4⟩ := bind_ok k3
-  obtain ⟨hlp, rfl⟩ := load_num h4
-  obtain ⟨stock, s5, h5, k5⟩ := bind_ok k4
-  obtain ⟨hstock, rfl⟩ := load_num h5
-  obtain ⟨_, _, _, hclaim, rfl⟩ := claimOf_ok k5
+  obtain ⟨lp, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨hlp, rfl⟩ := load_num h1
+  obtain ⟨out, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨hout, rfl⟩ := load_num h2
+  obtain ⟨both, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨hboth, _, rfl⟩ := checkedAdd64_ok h3
+  obtain ⟨x, s4, h4, k4⟩ := bind_ok k3
+  obtain ⟨hx, rfl⟩ := load_num h4
+  obtain ⟨y, s5, h5, k5⟩ := bind_ok k4
+  obtain ⟨hy, rfl⟩ := load_num h5
+  obtain ⟨yEnd, s6, h6, k6⟩ := bind_ok k5
+  obtain ⟨hyEnd, rfl⟩ := load_num h6
+  obtain ⟨stock, s7, h7, k7⟩ := bind_ok k6
+  obtain ⟨hstock, rfl⟩ := load_num h7
+  obtain ⟨_, _, _, hclaim, rfl⟩ := claimOf_ok k7
   refine ⟨?_, rfl⟩
-  rw [hclaim, ← hx, ← hy, ← hyEnd, ← hlp, ← hstock]
+  rw [hclaim, hboth, ← hx, ← hy, ← hyEnd, ← hlp, ← hout, ← hstock]
 
-/- What has to stay: the fees that are owed, and three quarters of the claim. If the caller asks for the money in Core
-(`back` = 1), the whole claim. -/
+/- What has to stay: the fees that are owed, what waits for Raydium (`aside`), and three quarters of the claim. If the caller asks for the
+money in Core (`back` = 1), the whole claim. -/
 theorem keepNow_ok {d back keep : UInt64} (h : keepNow d back s = .ok keep s') :
     ∃ claim : UInt64, claimNow d s = .ok claim s ∧
-      keep.toNat = owed s d + (if back = 1 then claim.toNat else claim.toNat * 3 / 4) ∧ s' = s := by
+      keep.toNat = owed s d + num s d Coin.aside + (if back = 1 then claim.toNat else claim.toNat * 3 / 4) ∧ s' = s := by
   unfold keepNow at h
   obtain ⟨creator, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hcreator, rfl⟩ := load_num h1
   obtain ⟨protocol, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨hprotocol, rfl⟩ := load_num h2
-  obtain ⟨sum, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨hsum, _, rfl⟩ := checkedAdd64_ok h3
-  obtain ⟨claim, s4, h4, k4⟩ := bind_ok k3
-  cases (claimNow_ok h4).2
-  obtain ⟨kept, s5, h5, k5⟩ := bind_ok k4
-  obtain ⟨hkept, rfl⟩ := keptOf_ok h5
-  obtain ⟨hkeep, _, rfl⟩ := checkedAdd64_ok k5
-  refine ⟨claim, h4, ?_, rfl⟩
+  obtain ⟨fees, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨hfees, _, rfl⟩ := checkedAdd64_ok h3
+  obtain ⟨aside, s4, h4, k4⟩ := bind_ok k3
+  obtain ⟨haside, rfl⟩ := load_num h4
+  obtain ⟨sum, s5, h5, k5⟩ := bind_ok k4
+  obtain ⟨hsum, _, rfl⟩ := checkedAdd64_ok h5
+  obtain ⟨claim, s6, h6, k6⟩ := bind_ok k5
+  cases (claimNow_ok h6).2
+  obtain ⟨kept, s7, h7, k7⟩ := bind_ok k6
+  obtain ⟨hkept, rfl⟩ := keptOf_ok h7
+  obtain ⟨hkeep, _, rfl⟩ := checkedAdd64_ok k7
+  refine ⟨claim, h6, ?_, rfl⟩
   unfold owed
-  rw [hkeep, hsum, hcreator, hprotocol]
+  rw [hkeep, hsum, hfees, hcreator, hprotocol, haside]
   by_cases hb : back = 1
   · rw [ite_eq_left hb, ite_eq_left (beq_iff_eq.mpr hb)]
   · rw [ite_eq_right hb, ite_eq_right (mt beq_iff_eq.mp hb), hkept]
@@ -88,39 +100,44 @@ theorem keepNow_ok {d back keep : UInt64} (h : keepNow d back s = .ok keep s') :
 /- What may go to Core is what the vault has beyond that. -/
 theorem spareNow_ok {accs d spare : UInt64} (h : spareNow accs d s = .ok spare s') :
     ∃ claim : UInt64, claimNow d s = .ok claim s ∧
-      spare.toNat = inVault s accs - (owed s d + claim.toNat * 3 / 4) ∧ s' = s := by
+      spare.toNat = inVault s accs - (owed s d + num s d Coin.aside + claim.toNat * 3 / 4) ∧ s' = s := by
   unfold spareNow at h
   obtain ⟨keep, s1, h1, k1⟩ := bind_ok h
   obtain ⟨claim, hclaim, hkeep, rfl⟩ := keepNow_ok h1
   obtain ⟨vault, s2, h2, k2⟩ := bind_ok k1
-  obtain ⟨usdc, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨husdc, rfl⟩ := inVault_ok h2 h3
+  obtain ⟨sol, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨hsol, rfl⟩ := inVault_ok h2 h3
   obtain ⟨rfl, rfl⟩ := pure_ok k3
-  exact ⟨claim, hclaim, by rw [minus_toNat, hkeep, husdc, ite_eq_right (by decide)], rfl⟩
+  exact ⟨claim, hclaim, by rw [minus_toNat, hkeep, hsol, ite_eq_right (by decide)], rfl⟩
 
-/- I7 for every payment into Core: whatever part `a` of the spare money goes there, the fees that are owed and three quarters
-of the claim stay in the coin's vault. -/
+/- I7 for every payment into Core: whatever part `a` of the spare money goes there, the fees that are owed, what waits for Raydium and three
+quarters of the claim stay in the coin's vault. -/
 theorem spareNow_keeps {accs d spare claim : UInt64} {s1 : SvmState} (h : spareNow accs d s = .ok spare s')
     (hc : claimNow d s = .ok claim s1) {a : Nat} (ha : a ≤ spare.toNat) :
-    a = 0 ∨ owed s d + claim.toNat * 3 / 4 + a ≤ inVault s accs := by
+    a = 0 ∨ owed s d + num s d Coin.aside + claim.toNat * 3 / 4 + a ≤ inVault s accs := by
   obtain ⟨claim', h1, hspare, _⟩ := spareNow_ok h
   rw [h1] at hc
   cases hc
   omega
 
+/- The vault can pay `a` and keeps what has to stay: the fees that are owed, what waits for Raydium, and three quarters of the claim. -/
+def Spares (accs d a : UInt64) (s : SvmState) : Prop :=
+  ∃ claim : UInt64, claimNow d s = .ok claim s ∧ owed s d + num s d Coin.aside + claim.toNat * 3 / 4 + a.toNat ≤ inVault s accs
+
 /- What the vault lacks. If all of it comes back from Core, the vault can pay every holder with `back` = 1, and three
-quarters of the claim with `back` = 0. -/
+quarters of the claim with `back` = 0, and what waits for Raydium is there too. -/
 theorem missingNow_ok {accs d back missing : UInt64} (h : missingNow accs d back s = .ok missing s') :
     ∃ claim : UInt64, claimNow d s = .ok claim s ∧
-      missing.toNat = owed s d + (if back = 1 then claim.toNat else claim.toNat * 3 / 4) - inVault s accs ∧ s' = s := by
+      missing.toNat = owed s d + num s d Coin.aside + (if back = 1 then claim.toNat else claim.toNat * 3 / 4) - inVault s accs ∧
+      s' = s := by
   unfold missingNow at h
   obtain ⟨keep, s1, h1, k1⟩ := bind_ok h
   obtain ⟨claim, hclaim, hkeep, rfl⟩ := keepNow_ok h1
   obtain ⟨vault, s2, h2, k2⟩ := bind_ok k1
-  obtain ⟨usdc, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨husdc, rfl⟩ := inVault_ok h2 h3
+  obtain ⟨sol, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨hsol, rfl⟩ := inVault_ok h2 h3
   obtain ⟨rfl, rfl⟩ := pure_ok k3
-  exact ⟨claim, hclaim, by rw [minus_toNat, hkeep, husdc], rfl⟩
+  exact ⟨claim, hclaim, by rw [minus_toNat, hkeep, hsol], rfl⟩
 
 /-! ## 2. The next price -/
 
@@ -204,13 +221,13 @@ theorem clock_ok {slot : UInt64} (h : getClockSlot s = .ok slot s') :
     rw [apart, apart, apart, apart, apart] <;> first | rfl | omega
 
 /- What step 2 gives. Core gets a new price only if the caller does not ask for money back, and once in a slot. It is the one
-of SPEC 6.9, from the numbers in the accounts. -/
+of SPEC 6.9, from the vault's exit price and the numbers in the accounts. -/
 theorem aim_ok {d m back next new : UInt64} (h : aim d m back s = .ok (next, new) s') (hd : IsData d) (hm : IsData m) :
     (new = 0 ∧ next = s.readU64 (m + Market.mark) ∧ (back = 1 ∨ s.slot.toNat ≤ num s m Market.lastSlot)) ∨
-    (new = 1 ∧ back ≠ 1 ∧ num s m Market.lastSlot < s.slot.toNat ∧ ∃ passed used : UInt64,
+    (new = 1 ∧ back ≠ 1 ∧ num s m Market.lastSlot < s.slot.toNat ∧ ∃ exit passed used : UInt64,
+      exit.toNat = exitAt (num s d Coin.x) (num s d Coin.y) (num s d Coin.netLong) (num s d Coin.netShort) ∧
       passed.toNat = s.slot.toNat - num s m Market.lastSlot ∧ (used = 0 ↔ Unused s m) ∧
-      nextPrice (s.readU64 (d + Coin.x)) (s.readU64 (d + Coin.y)) (s.readU64 (m + Market.mark)) (s.readU64 (m + Market.maxMove))
-        passed used s' = .ok next s') := by
+      nextPrice exit (s.readU64 (m + Market.mark)) (s.readU64 (m + Market.maxMove)) passed used s' = .ok next s') := by
   unfold aim at h
   obtain ⟨mark, s1, h1, k1⟩ := bind_ok h
   obtain ⟨rfl, e1⟩ := load_ok h1
@@ -235,27 +252,39 @@ theorem aim_ok {d m back next new : UInt64} (h : aim d m back s = .ok (next, new
     obtain ⟨y, s5, h5, k5⟩ := bind_ok k4
     obtain ⟨rfl, e5⟩ := load_ok h5
     subst e5
-    obtain ⟨move, s6, h6, k6⟩ := bind_ok k5
+    obtain ⟨netLong, s6, h6, k6⟩ := bind_ok k5
     obtain ⟨rfl, e6⟩ := load_ok h6
     subst e6
-    obtain ⟨used, s7, h7, k7⟩ := bind_ok k6
-    obtain ⟨hused, e7⟩ := inUse_ok h7
+    obtain ⟨netShort, s7, h7, k7⟩ := bind_ok k6
+    obtain ⟨rfl, e7⟩ := load_ok h7
     subst e7
-    obtain ⟨p, s8, h8, k8⟩ := bind_ok k7
-    obtain ⟨_, _, e8, _⟩ := nextPrice_ok h8
+    obtain ⟨exit, s8, h8, k8⟩ := bind_ok k7
+    obtain ⟨hexit, e8⟩ := exitPrice_ok h8
     subst e8
-    obtain ⟨hp, e9⟩ := pure_ok k8
+    obtain ⟨move, s9, h9, k9⟩ := bind_ok k8
+    obtain ⟨rfl, e9⟩ := load_ok h9
     subst e9
+    obtain ⟨used, s10, h10, k10⟩ := bind_ok k9
+    obtain ⟨hused, e10⟩ := inUse_ok h10
+    subst e10
+    obtain ⟨p, s11, h11, k11⟩ := bind_ok k10
+    obtain ⟨_, e11⟩ := nextPrice_ok h11
+    subst e11
+    obtain ⟨hp, e12⟩ := pure_ok k11
+    subst e12
     cases hp
-    refine .inr ⟨rfl, hw.1, Nat.lt_of_not_le hw.2, s2.slot - last, used, ?_, ?_, ?_⟩
+    refine .inr ⟨rfl, hw.1, Nat.lt_of_not_le hw.2, exit, s2.slot - last, used, ?_, ?_, ?_, ?_⟩
+    · rw [hexit, same d _ hd (by decide +kernel), same d _ hd (by decide +kernel), same d _ hd (by decide +kernel),
+        same d _ hd (by decide +kernel)]
+      rfl
     · rw [hlast] at hw ⊢
       exact sub_toNat (by omega)
     · rw [hused]
       unfold Unused num
       rw [same m _ hm (by decide +kernel), same m _ hm (by decide +kernel), same m _ hm (by decide +kernel),
         same m _ hm (by decide +kernel)]
-    · rw [same d _ hd (by decide +kernel), same d _ hd (by decide +kernel), same m _ hm (by decide +kernel)] at h8
-      exact h8
+    · rw [same m _ hm (by decide +kernel)] at h11
+      exact h11
 
 /- A call with `back` = 1 leaves the price alone: step 2 gives the price that Core has, and says that there is no new one. -/
 theorem aim_back {d m next new : UInt64} (h : aim d m 1 s = .ok (next, new) s') :
@@ -270,37 +299,68 @@ theorem aim_back {d m next new : UInt64} (h : aim d m 1 s = .ok (next, new) s') 
   cases hp
   exact ⟨rfl, rfl⟩
 
-/- Every new price is one that Core takes: above 0, at most 10 ^ 12, and inside Core's step while somebody has a position. In
-the slot right after the last price Core allows only half a step. A new market has the mark 0, but then nobody has a position
-yet. -/
+/- Every new price is one that Core takes: above 0, at most 10 ^ 12, and while somebody has a position no further from the mark than Core
+allows it (`coreStep`). It is no further away than the pace of the market either: a quarter of `maxMove` bps of the mark for each slot since
+the last price, but for no more than four of them. A new market has the mark 0, but then nobody has a position yet. -/
 theorem aim_inside {d m back next : UInt64} (h : aim d m back s = .ok (next, 1) s') (hd : IsData d) (hm : IsData m) :
     let mark := num s m Market.mark
     let step := num s m Market.maxMove
-    let reach := mark * (if s.slot.toNat - num s m Market.lastSlot = 1 ∧ 1 < step then step / 2 else step) / 10 ^ 4
+    let passed := s.slot.toNat - num s m Market.lastSlot
+    let core := mark * coreStep step passed / 10 ^ 4
+    let reach := mark * (step * min passed 4)
     (¬ Unused s m → 1 ≤ mark ∧ mark ≤ 10 ^ 12) →
-    1 ≤ next.toNat ∧ next.toNat ≤ 10 ^ 12 ∧ (¬ Unused s m → mark ≤ next.toNat + reach ∧ next.toNat ≤ mark + reach) := by
-  intro mark step reach hmark
-  rcases aim_ok h hd hm with ⟨h0, _⟩ | ⟨_, _, _, passed, used, hpassed, hused, hnext⟩
+    1 ≤ next.toNat ∧ next.toNat ≤ 10 ^ 12 ∧ (¬ Unused s m → (mark ≤ next.toNat + core ∧ next.toNat ≤ mark + core) ∧
+      mark * 40000 ≤ next.toNat * 40000 + reach ∧ next.toNat * 40000 ≤ mark * 40000 + reach) := by
+  intro mark step passed core reach hmark
+  rcases aim_ok h hd hm with ⟨h0, _⟩ | ⟨_, _, _, exit, passed', used, hexit, hpassed, hused, hnext⟩
   · exact absurd h0 (by decide)
-  · by_cases hu : Unused s m
-    · obtain ⟨p, hp, _, hv⟩ := nextPrice_ok hnext
-      obtain ⟨h1, h2, _⟩ := price_range hp
+  · have he : 1 ≤ exit.toNat ∧ exit.toNat ≤ 10 ^ 12 := by
+      rw [hexit]
+      exact priceAt_range _ _
+    by_cases hu : Unused s m
+    · obtain ⟨hv, _⟩ := nextPrice_ok hnext
       rw [ite_eq_left (hused.mpr hu)] at hv
       exact ⟨by omega, by omega, fun hn => absurd hu hn⟩
-    · obtain ⟨h1, h2⟩ := nextPrice_range hnext (hmark hu)
-      have hr := nextPrice_reach hnext (mt hused.mp hu)
-      rw [stepNow_ok, hpassed] at hr
-      exact ⟨h1, h2, fun _ => hr⟩
+    · obtain ⟨h1, h2⟩ := nextPrice_range hnext he (hmark hu)
+      have hr := nextPrice_core hnext (mt hused.mp hu)
+      have hs := nextPrice_slots hnext (mt hused.mp hu)
+      rw [hpassed] at hr hs
+      exact ⟨h1, h2, fun _ => ⟨hr, hs⟩⟩
+
+/- So the mark can arrive: the next price is the exit price itself as soon as that is inside the reach of this pace, and always while
+nobody has a position. Whether Core gets it now or the move has to wait is decided in step 5 (`carried`). Every market has a step far below
+`hstep`. -/
+theorem aim_arrives {d m back next : UInt64} (h : aim d m back s = .ok (next, 1) s') (hd : IsData d) (hm : IsData m)
+    (hstep : num s m Market.maxMove * 4 < 2 ^ 64) :
+    let mark := num s m Market.mark
+    let passed := s.slot.toNat - num s m Market.lastSlot
+    let reach := mark * (num s m Market.maxMove * min passed 4) / 40000
+    let exit := exitAt (num s d Coin.x) (num s d Coin.y) (num s d Coin.netLong) (num s d Coin.netShort)
+    (¬ Unused s m → mark ≤ exit + reach ∧ exit ≤ mark + reach) → next.toNat = exit := by
+  intro mark passed reach exit hnear
+  rcases aim_ok h hd hm with ⟨h0, _⟩ | ⟨_, _, _, exit', passed', used, hexit, hpassed, hused, hnext⟩
+  · exact absurd h0 (by decide)
+  · have hexit : exit'.toNat = exit := hexit
+    by_cases hu : Unused s m
+    · obtain ⟨hv, _⟩ := nextPrice_ok hnext
+      rw [ite_eq_left (hused.mpr hu)] at hv
+      exact hv.trans hexit
+    · have hk := hnear hu
+      rw [← hexit] at hk ⊢
+      refine nextPrice_arrives hnext ?_ ?_ <;> rw [pace_ok passed' hstep, hpassed]
+      · exact hk.1
+      · exact hk.2
 
 /-! ## 3. Money into Core -/
 
-/- What the market's buffer should have: a dollar before the first position, and then three steps of the larger side in Core,
-but no more than 30 bps of the curve's money. One and a half times of it fits into a word. -/
-theorem bufferNow_ok {d m top want : UInt64} (h : bufferNow d m top s = .ok want s') (hstep : num s d Coin.step ≤ 10 ^ 4) :
+/- What the market's buffer should have: 0.01 SOL before the first position, and then six steps of the larger side in Core, but no more than
+`insured` and never less than 0.01 SOL. One and a half times of it fits into a word. -/
+theorem bufferNow_ok {d m top want : UInt64} (h : bufferNow d m top s = .ok want s') (hstep : num s d Coin.step ≤ 10 ^ 4)
+    (him : num s d Coin.im ≤ 10 ^ 4) :
     let side := max (num s m Market.oiLong) (num s m Market.oiShort)
-    (Unused s m → want.toNat = 10 ^ 6) ∧
-    (¬ Unused s m → want.toNat = max (10 ^ 6)
-      (min ((worth side top.toNat * (3 * num s d Coin.step) + 9999) / 10 ^ 4) (num s d Coin.x * 30 / 10 ^ 4))) ∧
+    (Unused s m → want.toNat = 10 ^ 7) ∧
+    (¬ Unused s m → want.toNat = max (10 ^ 7) (min ((worth side top.toNat * (6 * num s d Coin.step) + 9999) / 10 ^ 4)
+      (insured (num s d Coin.x) (num s d Coin.im)))) ∧
     (want + want / 2).toNat = want.toNat + want.toNat / 2 ∧ s' = s := by
   intro side
   unfold bufferNow at h
@@ -324,24 +384,56 @@ theorem bufferNow_ok {d m top want : UInt64} (h : bufferNow d m top s = .ok want
     obtain ⟨x, s5, h5, k5⟩ := bind_ok k4
     obtain ⟨hx, e5⟩ := load_num h5
     subst e5
-    rw [hs] at hstep
-    obtain ⟨hwant, e6⟩ := bufferFor_ok k5 (by omega)
+    obtain ⟨im, s6, h6, k6⟩ := bind_ok k5
+    obtain ⟨hm, e6⟩ := load_num h6
     subst e6
-    refine ⟨fun hn => absurd (beq_iff_eq.mpr (hused.mpr hn)) hu, fun _ => ?_, bufferFor_half k5 (by omega), rfl⟩
-    rw [hwant, larger_toNat, hs, hx, ← hlong, ← hshort]
+    rw [hs] at hstep
+    rw [hm] at him
+    obtain ⟨hwant, e7⟩ := bufferFor_ok k6 (by omega)
+    subst e7
+    refine ⟨fun hn => absurd (beq_iff_eq.mpr (hused.mpr hn)) hu, fun _ => ?_, bufferFor_half k6 (by omega) him, rfl⟩
+    rw [hwant, larger_toNat, hs, hx, hm, ← hlong, ← hshort]
+
+/- `bufferNow` only reads, whatever the numbers in the coin account are. -/
+private theorem bufferNow_same {d m top want : UInt64} (h : bufferNow d m top s = .ok want s') : s' = s := by
+  unfold bufferNow at h
+  obtain ⟨_, s1, h1, k1⟩ := bind_ok h
+  cases (inUse_ok h1).2
+  split at k1
+  · exact (pure_ok k1).2
+  obtain ⟨_, s2, h2, k2⟩ := bind_ok k1
+  cases (load_ok h2).2
+  obtain ⟨_, s3, h3, k3⟩ := bind_ok k2
+  cases (load_ok h3).2
+  obtain ⟨_, s4, h4, k4⟩ := bind_ok k3
+  cases (load_ok h4).2
+  obtain ⟨_, s5, h5, k5⟩ := bind_ok k4
+  cases (load_ok h5).2
+  obtain ⟨_, s6, h6, k6⟩ := bind_ok k5
+  cases (load_ok h6).2
+  unfold bufferFor at k6
+  obtain ⟨_, s7, h7, k7⟩ := bind_ok k6
+  cases (value_ok h7).2
+  obtain ⟨_, s8, h8, k8⟩ := bind_ok k7
+  cases (cl_ok h8).2.2
+  obtain ⟨_, s9, h9, k9⟩ := bind_ok k8
+  cases (insuredOf_ok h9).2
+  exact (pure_ok k9).2
 
 /- Step 3 leaves the market's buffer alone if it has what it should have, or if what could go there is not worth a transfer, and
 with `back` = 1 also if nobody uses the market. If not, the buffer gets what is missing to one and a half times of what it
-should have, or all that the vault can spare. What is owed and three quarters of the claim stay (I7). -/
-theorem fundBuffer_ok {accs d m top back : UInt64} (h : fundBuffer accs d m top back s = .ok () s')
-    (hstep : num s d Coin.step ≤ 10 ^ 4) :
+should have, but no more than the fund and no more than what the vault can spare. The fund has exactly this much less before the payment,
+and nothing else in the coin account changes. What is owed, what waits for Raydium and three quarters of the claim stay (I7). -/
+theorem fundBuffer_ok {accs d m top back : UInt64} (h : fundBuffer accs d m top back s = .ok () s') (hd : d.toNat < 2 ^ 63)
+    (hstep : num s d Coin.step ≤ 10 ^ 4) (him : num s d Coin.im ≤ 10 ^ 4) :
     (s' = s ∧ back = 1 ∧ Unused s m) ∨ ∃ want : UInt64, bufferNow d m top s = .ok want s ∧
-      let missing := want.toNat + want.toNat / 2 - num s m Market.buffer
+      let missing := min (want.toNat + want.toNat / 2 - num s m Market.buffer) (num s d Coin.fund)
       (s' = s ∧ (want.toNat ≤ num s m Market.buffer ∨
-        ∃ spare : UInt64, spareNow accs d s = .ok spare s ∧ min missing spare.toNat < 50000)) ∨
-      ∃ a spare claim : UInt64, moveMoney accs d 1 24 a s = .ok () s' ∧ spareNow accs d s = .ok spare s ∧
+        ∃ spare : UInt64, spareNow accs d s = .ok spare s ∧ min missing spare.toNat < 500000)) ∨
+      ∃ (a spare claim : UInt64) (t : SvmState), moveMoney accs d 1 24 a t = .ok () s' ∧
+        num t d Coin.fund + a.toNat = num s d Coin.fund ∧ OnlyAt d [Coin.fund] s t ∧ spareNow accs d s = .ok spare s ∧
         claimNow d s = .ok claim s ∧ num s m Market.buffer < want.toNat ∧ a.toNat = min missing spare.toNat ∧
-        50000 ≤ a.toNat ∧ owed s d + claim.toNat * 3 / 4 + a.toNat ≤ inVault s accs := by
+        500000 ≤ a.toNat ∧ owed s d + num s d Coin.aside + claim.toNat * 3 / 4 + a.toNat ≤ inVault s accs := by
   unfold fundBuffer at h
   obtain ⟨used, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hused, e1⟩ := inUse_ok h1
@@ -354,30 +446,74 @@ theorem fundBuffer_ok {accs d m top back : UInt64} (h : fundBuffer accs d m top 
   obtain ⟨hthere, e2⟩ := load_num h2
   subst e2
   obtain ⟨want, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨_, _, hhalf, e3⟩ := bufferNow_ok h3 hstep
+  obtain ⟨_, _, hhalf, e3⟩ := bufferNow_ok h3 hstep him
   subst e3
   refine .inr ⟨want, h3, ?_⟩
   intro missing
   split at k3
   · rename_i hw
-    obtain ⟨spare, s4, h4, k4⟩ := bind_ok k3
-    obtain ⟨claim, hclaim, _, e4⟩ := spareNow_ok h4
+    obtain ⟨fund, s4, h4, k4⟩ := bind_ok k3
+    obtain ⟨hfund, e4⟩ := load_num h4
     subst e4
+    obtain ⟨spare, s5, h5, k5⟩ := bind_ok k4
+    obtain ⟨claim, hclaim, _, e5⟩ := spareNow_ok h5
+    subst e5
     rw [lt_toNat] at hw
-    have ha := lesser_toNat (want + want / 2 - there) spare
-    rw [sub_toNat (by omega), hhalf, ← hthere] at ha
-    dsimp only at k4
-    split at k4
+    have ha := lesser_toNat (lesser (want + want / 2 - there) fund) spare
+    rw [lesser_toNat (want + want / 2 - there), sub_toNat (by omega), hhalf, ← hthere, ← hfund] at ha
+    dsimp only at k5
+    generalize lesser (lesser (want + want / 2 - there) fund) spare = a at ha k5
+    have ha : a.toNat = min missing spare.toNat := ha
+    have hmost : missing ≤ num s5 d Coin.fund := Nat.min_le_right _ _
+    split at k5
     · rename_i hc
-      have hc : 50000 ≤ (lesser (want + want / 2 - there) spare).toNat := le_toNat.mp hc
-      have h7 := spareNow_keeps h4 hclaim (a := (lesser (want + want / 2 - there) spare).toNat) (by omega)
-      exact .inr ⟨_, spare, claim, k4, h4, hclaim, by omega, ha, hc, by omega⟩
+      have hc : 500000 ≤ a.toNat := le_toNat.mp hc
+      have h7 := spareNow_keeps h5 hclaim (a := a.toNat) (by omega)
+      obtain ⟨_, t, h6, k6⟩ := bind_ok k5
+      obtain ⟨hleft, o⟩ := store_ok h6 hd
+      rw [sub_toNat (by omega), ← hfund] at hleft
+      exact .inr ⟨a, spare, claim, t, k6, by omega, o, h5, hclaim, by omega, ha, hc, by omega⟩
     · rename_i hc
-      have hc : ¬ 50000 ≤ (lesser (want + want / 2 - there) spare).toNat := fun hn => hc (le_toNat.mpr hn)
-      exact .inl ⟨(pure_ok k4).2, .inr ⟨spare, h4, by omega⟩⟩
+      have hc : ¬ 500000 ≤ a.toNat := fun hn => hc (le_toNat.mpr hn)
+      exact .inl ⟨(pure_ok k5).2, .inr ⟨spare, h5, by omega⟩⟩
   · rename_i hw
     rw [lt_toNat] at hw
     exact .inl ⟨(pure_ok k3).2, .inl (by omega)⟩
+
+/- The same without what the amount is, for whatever numbers: step 3 does nothing, or it pays something into the buffer that the fund has
+and the vault can spare, and right before the payment the fund has exactly this much less. -/
+theorem fundBuffer_pays {accs d m top back : UInt64} (h : fundBuffer accs d m top back s = .ok () s') (hd : d.toNat < 2 ^ 63) :
+    s' = s ∨ ∃ (a : UInt64) (t : SvmState), moveMoney accs d 1 24 a t = .ok () s' ∧
+      num t d Coin.fund + a.toNat = num s d Coin.fund ∧ OnlyAt d [Coin.fund] s t ∧ Spares accs d a s := by
+  unfold fundBuffer at h
+  obtain ⟨_, s1, h1, k1⟩ := bind_ok h
+  cases (inUse_ok h1).2
+  split at k1
+  · exact .inl (pure_ok k1).2
+  obtain ⟨there, s2, h2, k2⟩ := bind_ok k1
+  cases (load_ok h2).2
+  obtain ⟨want, s3, h3, k3⟩ := bind_ok k2
+  cases bufferNow_same h3
+  split at k3
+  · obtain ⟨fund, s4, h4, k4⟩ := bind_ok k3
+    obtain ⟨hfund, rfl⟩ := load_num h4
+    obtain ⟨spare, s5, h5, k5⟩ := bind_ok k4
+    obtain ⟨claim, hclaim, _, e5⟩ := spareNow_ok h5
+    subst e5
+    have ha := lesser_toNat (lesser (want + want / 2 - there) fund) spare
+    rw [lesser_toNat (want + want / 2 - there)] at ha
+    dsimp only at k5
+    generalize lesser (lesser (want + want / 2 - there) fund) spare = a at ha k5
+    split at k5
+    · rename_i hc
+      have hc : 500000 ≤ a.toNat := le_toNat.mp hc
+      have h7 := spareNow_keeps h5 hclaim (a := a.toNat) (by omega)
+      obtain ⟨_, t, h6, k6⟩ := bind_ok k5
+      obtain ⟨hleft, o⟩ := store_ok h6 hd
+      rw [sub_toNat (by omega)] at hleft
+      exact .inr ⟨a, t, k6, by omega, o, claim, hclaim, by omega⟩
+    · exact .inl (pure_ok k5).2
+  · exact .inl (pure_ok k3).2
 
 /- The market of the coin is there and open. -/
 def Live (s : SvmState) (m : UInt64) : Prop := m ≠ 0 ∧ s.readU8 (m + Market.status) = 0
@@ -489,14 +625,15 @@ theorem bothNow_ok {d q : UInt64} (h : bothNow d s = .ok q s') : q.toNat = both 
 /- The steps of `targetNow`: the target is made for a side `q` that is not smaller than the larger side of the users. -/
 private theorem target_parts {d top target : UInt64} (h : targetNow d top s = .ok target s') :
     s' = s ∧ ∃ q size : UInt64, q.toNat = max (both s d)
-        ((num s d Coin.y - num s d Coin.yEnd + num s d Coin.lp) * max (num s d Coin.maxLong) (num s d Coin.maxShort) / 10 ^ 8) ∧
+        (coinsFor (num s d Coin.x) (num s d Coin.y) (num s d Coin.lp) top.toNat *
+          max (num s d Coin.maxLong) (num s d Coin.maxShort) / 10 ^ 8) ∧
       value q top s = .ok size s ∧ targetOf size (s.readU64 (d + Coin.im)) s = .ok target s := by
   unfold targetNow at h
-  obtain ⟨y, s1, h1, k1⟩ := bind_ok h
-  obtain ⟨hy, e1⟩ := load_num h1
+  obtain ⟨x, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨hx, e1⟩ := load_num h1
   subst e1
-  obtain ⟨yEnd, s2, h2, k2⟩ := bind_ok k1
-  obtain ⟨hyEnd, e2⟩ := load_num h2
+  obtain ⟨y, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨hy, e2⟩ := load_num h2
   subst e2
   obtain ⟨lp, s3, h3, k3⟩ := bind_ok k2
   obtain ⟨hlp, e3⟩ := load_num h3
@@ -508,7 +645,7 @@ private theorem target_parts {d top target : UInt64} (h : targetNow d top s = .o
   obtain ⟨hshort, e5⟩ := load_num h5
   subst e5
   obtain ⟨limit, s6, h6, k6⟩ := bind_ok k5
-  obtain ⟨_, hlimit, e6⟩ := limitOf_ok h6
+  obtain ⟨hlimit, e6⟩ := limitOf_ok h6
   subst e6
   obtain ⟨q, s7, h7, k7⟩ := bind_ok k6
   obtain ⟨hq, e7⟩ := bothNow_ok h7
@@ -520,15 +657,15 @@ private theorem target_parts {d top target : UInt64} (h : targetNow d top s = .o
   obtain ⟨rfl, e9⟩ := load_ok h9
   subst e9
   obtain ⟨_, rfl⟩ := targetOf_ok k9
-  exact ⟨rfl, _, size, by rw [larger_toNat, hq, hlimit, larger_toNat, hy, hyEnd, hlp, hlong, hshort], h8, k9⟩
+  exact ⟨rfl, _, size, by rw [larger_toNat, hq, hlimit, larger_toNat, hx, hy, hlp, hlong, hshort], h8, k9⟩
 
-/- What the vault should have in Core: the initial margin of the largest side that the limits allow, or of the larger side of
-the users if that is more, with a quarter on top, and a dollar. -/
+/- What the vault should have in Core at the price `top`: the initial margin of the largest side that the limits allow at this price, or of
+the larger side of the users if that is more, with a quarter on top, and 0.01 SOL. -/
 theorem targetNow_ok {d top target : UInt64} (h : targetNow d top s = .ok target s') :
     let largest := max (num s d Coin.maxLong) (num s d Coin.maxShort)
-    let limit := (num s d Coin.y - num s d Coin.yEnd + num s d Coin.lp) * largest / 10 ^ 8
+    let limit := coinsFor (num s d Coin.x) (num s d Coin.y) (num s d Coin.lp) top.toNat * largest / 10 ^ 8
     let size := worth (max (both s d) limit) top.toNat
-    target.toNat = ((size + size / 4) * num s d Coin.im + 9999) / 10 ^ 4 + 10 ^ 6 ∧ s' = s := by
+    target.toNat = ((size + size / 4) * num s d Coin.im + 9999) / 10 ^ 4 + 10 ^ 7 ∧ s' = s := by
   intro largest limit size
   obtain ⟨hs, q, size', hq, hsize, htarget⟩ := target_parts h
   refine ⟨?_, hs⟩
@@ -536,16 +673,16 @@ theorem targetNow_ok {d top target : UInt64} (h : targetNow d top s = .ok target
   rfl
 
 /- Step 4 leaves the vault's portfolio alone if it lacks no more than 1 / 16 of its target or if what the vault can spare is
-not worth a transfer. If not, the portfolio gets what it lacks, or all that the vault can spare. What is owed and three
-quarters of the claim stay (I7). -/
+not worth a transfer. If not, the portfolio gets what it lacks, or all that the vault can spare. What is owed, what waits for Raydium and
+three quarters of the claim stay (I7). -/
 theorem fundMaker_ok {accs d m p top went : UInt64} (h : fundMaker accs d m p top s = .ok went s') :
     ∃ target equity : UInt64, targetNow d top s = .ok target s ∧ equityNow m p s = .ok equity s ∧
       let missing := target.toNat - equity.toNat
       (went = 0 ∧ s' = s ∧ (missing ≤ target.toNat / 16 ∨
-        ∃ spare : UInt64, spareNow accs d s = .ok spare s ∧ min missing spare.toNat < 50000)) ∨
+        ∃ spare : UInt64, spareNow accs d s = .ok spare s ∧ min missing spare.toNat < 500000)) ∨
       (went = 1 ∧ ∃ a spare claim : UInt64, moveMoney accs d 2 6 a s = .ok () s' ∧ spareNow accs d s = .ok spare s ∧
-        claimNow d s = .ok claim s ∧ a.toNat = min missing spare.toNat ∧ 50000 ≤ a.toNat ∧
-        owed s d + claim.toNat * 3 / 4 + a.toNat ≤ inVault s accs) := by
+        claimNow d s = .ok claim s ∧ a.toNat = min missing spare.toNat ∧ 500000 ≤ a.toNat ∧
+        owed s d + num s d Coin.aside + claim.toNat * 3 / 4 + a.toNat ≤ inVault s accs) := by
   unfold fundMaker at h
   obtain ⟨target, s1, h1, k1⟩ := bind_ok h
   obtain ⟨_, e1⟩ := targetNow_ok h1
@@ -570,11 +707,11 @@ theorem fundMaker_ok {accs d m p top went : UInt64} (h : fundMaker accs d m p to
   rw [hmissing] at ha
   split at k3
   · rename_i hc
-    have hc : (lesser (minus target equity) spare).toNat < 50000 := lt_toNat.mp hc
+    have hc : (lesser (minus target equity) spare).toNat < 500000 := lt_toNat.mp hc
     obtain ⟨rfl, rfl⟩ := pure_ok k3
     exact .inl ⟨rfl, rfl, .inr ⟨spare, h3, by omega⟩⟩
   · rename_i hc
-    have hc : ¬ (lesser (minus target equity) spare).toNat < 50000 := fun hn => hc (lt_toNat.mpr hn)
+    have hc : ¬ (lesser (minus target equity) spare).toNat < 500000 := fun hn => hc (lt_toNat.mpr hn)
     obtain ⟨_, s4, h4, k4⟩ := bind_ok k3
     obtain ⟨rfl, rfl⟩ := pure_ok k4
     have h7 := spareNow_keeps h3 hclaim (a := (lesser (minus target equity) spare).toNat) (by omega)
@@ -613,7 +750,7 @@ theorem keepUp_back {accs d m p went : UInt64} (h : keepUp accs d m p 1 s = .ok 
   obtain ⟨_, e3⟩ := load_ok h3
   subst e3
   obtain ⟨w, t2, h4, k4⟩ := bind_ok k3
-  unfold fund at h4
+  unfold fundBoth at h4
   obtain ⟨_, t3, h5, k5⟩ := bind_ok h4
   rw [ite_eq_left (by rw [show ((1 : UInt64) == 1) = true from rfl, Bool.true_or])] at k5
   obtain ⟨rfl, rfl⟩ := pure_ok k5
@@ -623,13 +760,14 @@ theorem keepUp_back {accs d m p went : UInt64} (h : keepUp accs d m p 1 s = .ok 
 
 /-! ## 4. The price that Core gets -/
 
-/- When a move of the price has to wait, whatever the vault's money is: a rise while the longs of the users would be worth
-more than 12% of the curve's money after it, and a move from which the vault gains while losers owe it more than 15 bps of
-that money. -/
+/- When a move of the price has to wait, whatever the vault's money is: a rise after which the longs of the users would be more than
+12% of the coins that the curve has at that price, and a move from which the vault gains while losers owe it more than 15 bps of the
+curve's money. -/
 theorem mustWait_ok {d m p mark next wait : UInt64} (h : mustWait d m p mark next s = .ok wait s') :
     let x := num s d Coin.x
     let debt := num s m Market.owed - num s m Market.pool
-    let large := mark.toNat < next.toNat ∧ x * 1200 / 10 ^ 4 < worth (num s d Coin.longs) next.toNat
+    let large := mark.toNat < next.toNat ∧
+      num s d Coin.y * 144 / 10 ^ 8 < worth (num s d Coin.longs) next.toNat * num s d Coin.longs / x
     let early := (next.toNat < mark.toNat ∧ 0 < num s d Coin.netLong ∨ mark.toNat < next.toNat ∧ 0 < num s d Coin.netShort) ∧
       x * 15 / 10 ^ 4 < min (num s p Portfolio.pnl) debt
     (wait = 1 ∧ (large ∨ early) ∨ wait = 0 ∧ ¬ (large ∨ early)) ∧ s' = s := by
@@ -641,10 +779,13 @@ theorem mustWait_ok {d m p mark next wait : UInt64} (h : mustWait d m p mark nex
   obtain ⟨longs, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨hlongs, e2⟩ := load_num h2
   subst e2
-  obtain ⟨w, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨y, s0, h0, k0⟩ := bind_ok k2
+  obtain ⟨hy, e0⟩ := load_num h0
+  subst e0
+  obtain ⟨w, s3, h3, k3⟩ := bind_ok k0
   obtain ⟨hw, e3⟩ := tooLarge_ok h3
   subst e3
-  rw [← hx, ← hlongs] at hw
+  rw [← hx, ← hlongs, ← hy] at hw
   by_cases hl : large
   · rw [ite_eq_left hl] at hw
     subst hw
@@ -680,8 +821,8 @@ theorem mustWait_ok {d m p mark next wait : UInt64} (h : mustWait d m p mark nex
 def mustAt (s : SvmState) (d : UInt64) (p : Nat) : Nat :=
   must (num s d Coin.longs) (num s d Coin.shorts) p (num s d Coin.im) (num s d Coin.mm)
 
-/- What `carried` does if the vault has a portfolio: the last price stays if the move has to wait, or if the vault has less than -/
-/- `needFor` asks for. -/
+/- What `carried` does if the vault has a portfolio: the last price stays if the move has to wait, or if the vault has less than `needFor`
+asks for. -/
 private theorem carried_parts {d m p next new equity : UInt64} {s1 : SvmState} (h : carried d m p next s = .ok new s')
     (hp : p ≠ 0) (he : equityNow m p s = .ok equity s1) (him : num s d Coin.im ≤ 10 ^ 4)
     (hmm : num s d Coin.mm ≤ num s d Coin.im) :
@@ -783,7 +924,7 @@ theorem carried_pays {d m p next new equity top target mm liq maxLong maxShort :
     mark ≤ top.toNat → (both s d ≠ 0 → mark ≤ next.toNat + reach ∧ next.toNat ≤ mark + reach) →
     new = next ∨ mustWait d m p (s.readU64 (m + Market.mark)) next s = .ok 1 s := by
   intro mark reach htop hstep
-  have him : num s d Coin.im ≤ 10 ^ 4 := (tierOk_ok hterms).2.2.2.1
+  have him : num s d Coin.im ≤ 10 ^ 4 := (tierOk_ok hterms).2.2.2.2.1
   obtain ⟨_, ⟨hwait, _⟩ | ⟨held, netLong, longs, shorts, im, mm', need, _, hheld', hnet, hlongs, hshorts, him', hmm', hneed,
     hnew⟩⟩ := carried_parts h hp he him hmm
   · exact .inr hwait
@@ -961,7 +1102,7 @@ private theorem surplus_parts {accs d m p back a : UInt64} (h : surplus accs d m
 /- Step 8, while the market is open or the vault has a place in it: what comes back from the vault's portfolio is what the vault
 lacks, or what the portfolio has above its target if it has more than one and a half times of that, whichever is more. But it
 is no more than its free money, and it leaves the initial margin of the larger side of the users and of the vault's own
-position. Less than five cents are not worth a transfer. The target of a coin is always far below `hfit`. -/
+position. Less than 0.0005 SOL are not worth a transfer. The target of a coin is always far below `hfit`. -/
 theorem surplus_ok {accs d m p back a equity missing target : UInt64} {s1 s2 s3 : SvmState}
     (h : surplus accs d m p back s = .ok a s') (hopen : Live s m ∨ HasPlace s m p) (he : equityNow m p s = .ok equity s1)
     (hmissing : missingNow accs d back s = .ok missing s2)
@@ -970,7 +1111,7 @@ theorem surplus_ok {accs d m p back a equity missing target : UInt64} {s1 s2 s3 
     let above := if target.toNat + target.toNat / 2 < equity.toNat then equity.toNat - target.toNat else 0
     let keep := max (num s p Portfolio.totalIm) (margin (both s d) (num s m Market.mark) (num s d Coin.im))
     let b := min (max missing.toNat above) (min (num s p Portfolio.capital) (equity.toNat - keep))
-    a.toNat = (if b < 50000 then 0 else b) ∧ s' = s := by
+    a.toNat = (if b < 500000 then 0 else b) ∧ s' = s := by
   intro above keep b
   obtain ⟨hs, ⟨h1, h2, _⟩ | ⟨_, equity', missing', target', q, keep', above', b', he', hm', ht', hq, hkeep, habove, hb, ha⟩⟩ :=
     surplus_parts h
@@ -1004,12 +1145,12 @@ theorem surplus_ok {accs d m p back a equity missing target : UInt64} {s1 s2 s3 
     rfl
   rw [ha]
   by_cases hc : b' < leastMove
-  · have hc' : b < 50000 := by
+  · have hc' : b < 500000 := by
       rw [← hb']
       exact lt_toNat.mp hc
     rw [ite_eq_left hc, ite_eq_left hc']
     rfl
-  · have hc' : ¬ b < 50000 := by
+  · have hc' : ¬ b < 500000 := by
       rw [← hb']
       exact fun hn => hc (lt_toNat.mpr hn)
     rw [ite_eq_right hc, ite_eq_right hc', hb']
@@ -1102,7 +1243,8 @@ theorem uncleared_ok {m waits : UInt64} (h : uncleared m s = .ok waits s') :
 
 /- What the buffer gives back while somebody has a position: nothing if the market is not open or a side is not cleared, and
 else what it has above one and a half times of what it should have. -/
-theorem bufferAbove_ok {d m there a : UInt64} (h : bufferAbove d m there s = .ok a s') (hstep : num s d Coin.step ≤ 10 ^ 4) :
+theorem bufferAbove_ok {d m there a : UInt64} (h : bufferAbove d m there s = .ok a s') (hstep : num s d Coin.step ≤ 10 ^ 4)
+    (him : num s d Coin.im ≤ 10 ^ 4) :
     (¬ Live s m ∨ Uncleared s m → a = 0) ∧
     (Live s m → ¬ Uncleared s m → ∃ want : UInt64, bufferNow d m (s.readU64 (m + Market.mark)) s = .ok want s ∧
       a.toNat = there.toNat - (want.toNat + want.toNat / 2)) ∧ s' = s := by
@@ -1123,7 +1265,7 @@ theorem bufferAbove_ok {d m there a : UInt64} (h : bufferAbove d m there s = .ok
       obtain ⟨rfl, e3⟩ := load_ok h3
       subst e3
       obtain ⟨want, s4, h4, k4⟩ := bind_ok k3
-      obtain ⟨_, _, hhalf, e4⟩ := bufferNow_ok h4 hstep
+      obtain ⟨_, _, hhalf, e4⟩ := bufferNow_ok h4 hstep him
       subst e4
       obtain ⟨rfl, rfl⟩ := pure_ok k4
       exact ⟨fun hn => absurd hn (not_or.mpr ⟨not_not_intro hl, hw⟩), fun _ _ => ⟨want, h4, by rw [minus_toNat, hhalf]⟩, rfl⟩
@@ -1133,10 +1275,11 @@ theorem bufferAbove_ok {d m there a : UInt64} (h : bufferAbove d m there s = .ok
 
 /- The buffer is there for losses that broke positions cannot pay. While somebody has a position it never gives back so much
 that less than one and a half times of what it should have at this price stays. -/
-theorem bufferAbove_leaves {d m there a : UInt64} (h : bufferAbove d m there s = .ok a s') (hstep : num s d Coin.step ≤ 10 ^ 4) :
+theorem bufferAbove_leaves {d m there a : UInt64} (h : bufferAbove d m there s = .ok a s') (hstep : num s d Coin.step ≤ 10 ^ 4)
+    (him : num s d Coin.im ≤ 10 ^ 4) :
     a = 0 ∨ ∃ want : UInt64, bufferNow d m (s.readU64 (m + Market.mark)) s = .ok want s ∧
       want.toNat + want.toNat / 2 + a.toNat = there.toNat := by
-  obtain ⟨h0, h1, _⟩ := bufferAbove_ok h hstep
+  obtain ⟨h0, h1, _⟩ := bufferAbove_ok h hstep him
   by_cases hc : ¬ Live s m ∨ Uncleared s m
   · exact .inl (h0 hc)
   · obtain ⟨hl, hu⟩ := not_or.mp hc
@@ -1148,7 +1291,7 @@ theorem bufferAbove_leaves {d m there a : UInt64} (h : bufferAbove d m there s =
 /- Step 9: how much comes back from the buffer. After the end of the market it is all of it, while nobody has a position it
 is no more than what the vault lacks, and else it is what `bufferAbove` says. -/
 theorem bufferBack_ok {accs d m back a : UInt64} (h : bufferBack accs d m back s = .ok a s')
-    (hstep : num s d Coin.step ≤ 10 ^ 4) :
+    (hstep : num s d Coin.step ≤ 10 ^ 4) (him : num s d Coin.im ≤ 10 ^ 4) :
     let over := s.readU8 (m + Market.status) = 2
     (over → a.toNat = num s m Market.buffer) ∧
     (¬ over → Unused s m → ∃ missing : UInt64, missingNow accs d back s = .ok missing s ∧
@@ -1180,19 +1323,55 @@ theorem bufferBack_ok {accs d m back a : UInt64} (h : bufferBack accs d m back s
       obtain ⟨rfl, rfl⟩ := pure_ok k4
       exact ⟨fun _ _ => ⟨missing, h4, by rw [lesser_toNat, hthere]⟩, fun _ hn => absurd hu hn, rfl⟩
     · rw [ite_eq_right fun hn => hu (hused.mp (beq_iff_eq.mp hn))] at k3
-      obtain ⟨_, _, e4⟩ := bufferAbove_ok k3 hstep
+      obtain ⟨_, _, e4⟩ := bufferAbove_ok k3 hstep him
       subst e4
       exact ⟨fun _ hn => absurd hn hu, fun _ _ => ⟨there, hthere, k3⟩, rfl⟩
 
-/- Step 9 as a whole: first this amount comes back from the buffer, if the market is over or if it is worth a transfer, and
-then everything that Core has left over. -/
-theorem emptyPots_ok {accs d m back : UInt64} (h : emptyPots accs d m back s = .ok () s') (hstep : num s d Coin.step ≤ 10 ^ 4) :
+/- `bufferAbove` and `bufferBack` only read, whatever the numbers in the coin account are. -/
+private theorem bufferAbove_same {d m there a : UInt64} (h : bufferAbove d m there s = .ok a s') : s' = s := by
+  unfold bufferAbove at h
+  obtain ⟨_, s1, h1, k1⟩ := bind_ok h
+  cases (isLive_ok h1).2
+  obtain ⟨_, s2, h2, k2⟩ := bind_ok k1
+  cases (uncleared_ok h2).2
+  split at k2
+  · exact (pure_ok k2).2
+  obtain ⟨_, s3, h3, k3⟩ := bind_ok k2
+  cases (load_ok h3).2
+  obtain ⟨_, s4, h4, k4⟩ := bind_ok k3
+  cases bufferNow_same h4
+  exact (pure_ok k4).2
+
+private theorem bufferBack_same {accs d m back a : UInt64} (h : bufferBack accs d m back s = .ok a s') : s' = s := by
+  unfold bufferBack at h
+  obtain ⟨_, s1, h1, k1⟩ := bind_ok h
+  cases (load_ok h1).2
+  obtain ⟨_, s2, h2, k2⟩ := bind_ok k1
+  cases (load8_ok h2).2
+  split at k2
+  · exact (pure_ok k2).2
+  obtain ⟨_, s3, h3, k3⟩ := bind_ok k2
+  cases (inUse_ok h3).2
+  split at k3
+  · obtain ⟨_, s4, h4, k4⟩ := bind_ok k3
+    obtain ⟨_, _, _, e4⟩ := missingNow_ok h4
+    subst e4
+    exact (pure_ok k4).2
+  · exact bufferAbove_same k3
+
+/- Step 9 as a whole: first this amount comes back from the buffer, if the market is over or if it is worth a transfer, and the fund gets
+exactly this much. Then everything comes that Core has left over, and that is not for the fund. -/
+theorem emptyPots_ok {accs d m back : UInt64} (h : emptyPots accs d m back s = .ok () s') (hd : d.toNat < 2 ^ 63) :
+    let over := s.readU8 (m + Market.status) = 2
     ∃ (a : UInt64) (t : SvmState), bufferBack accs d m back s = .ok a s ∧
-      (t = s ∨ moveMoney accs d 1 25 a s = .ok () t ∧ a ≠ 0 ∧ (s.readU8 (m + Market.status) = 2 ∨ 50000 ≤ a.toNat)) ∧
+      (t = s ∧ (a = 0 ∨ ¬ over ∧ a.toNat < 500000) ∨ a ≠ 0 ∧ (over ∨ 500000 ≤ a.toNat) ∧
+        ∃ u : SvmState, moveMoney accs d 1 25 a s = .ok () u ∧ num t d Coin.fund = num u d Coin.fund + a.toNat ∧
+          OnlyAt d [Coin.fund] u t) ∧
       (s' = t ∨ moveMoney accs d 1 21 0 t = .ok () s') := by
+  intro over
   unfold emptyPots at h
   obtain ⟨a, s1, h1, k1⟩ := bind_ok h
-  obtain ⟨_, _, _, e1⟩ := bufferBack_ok h1 hstep
+  have e1 := bufferBack_same h1
   subst e1
   obtain ⟨status, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨hstatus, e2⟩ := load8_ok h2
@@ -1206,12 +1385,64 @@ theorem emptyPots_ok {accs d m back : UInt64} (h : emptyPots accs d m back s = .
     split at g2
     · exact .inr g2
     · exact .inl (pure_ok g2).2
+  have hc : (a != 0 && (status == 2 || decide (leastMove ≤ a))) = true ↔ a ≠ 0 ∧ (over ∨ 500000 ≤ a.toNat) := by
+    rw [Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, beq_iff_eq, decide_eq_true_eq, le_toNat, hstatus]
+    rfl
   split at k2
-  · rename_i hc
-    obtain ⟨_, t, h3, k3⟩ := bind_ok k2
-    rw [Bool.and_eq_true, Bool.or_eq_true, bne_iff_ne, beq_iff_eq, decide_eq_true_eq, le_toNat] at hc
-    exact ⟨a, t, h1, .inr ⟨h3, hc.1, hc.2.imp (fun hn => hstatus.symm.trans hn) id⟩, last k3⟩
-  · exact ⟨a, s2, h1, .inl rfl, last k2⟩
+  · rename_i hw
+    obtain ⟨_, u, h3, k3⟩ := bind_ok k2
+    obtain ⟨fund, u1, h4, k4⟩ := bind_ok k3
+    obtain ⟨hfund, e4⟩ := load_num h4
+    subst e4
+    obtain ⟨sum, u2, h5, k5⟩ := bind_ok k4
+    obtain ⟨hsum, _, e5⟩ := checkedAdd64_ok h5
+    subst e5
+    obtain ⟨_, t, h6, k6⟩ := bind_ok k5
+    obtain ⟨hleft, o⟩ := store_ok h6 hd
+    exact ⟨a, t, h1, .inr ⟨(hc.mp hw).1, (hc.mp hw).2, _, h3, by rw [hleft, hsum, hfund], o⟩, last k6⟩
+  · rename_i hw
+    have hw := mt hc.mpr hw
+    refine ⟨a, _, h1, .inl ⟨rfl, ?_⟩, last k2⟩
+    by_cases hz : a = 0
+    · exact .inl hz
+    · obtain ⟨h3, h4⟩ := not_or.mp fun hn => hw ⟨hz, hn⟩
+      exact .inr ⟨h3, Nat.lt_of_not_le h4⟩
+
+/- Step 10, the last one: the fund has no more than what the market's buffer lacks of `insured`, and `relief` has no more than a thousandth
+of `x`. Without a market nothing is in a buffer. Nothing else in the coin account changes. -/
+theorem trimFund_ok {d m : UInt64} (h : trimFund d m s = .ok () s') (hd : d.toNat < 2 ^ 63) :
+    let there := if m = 0 then 0 else num s m Market.buffer
+    num s' d Coin.fund = min (num s d Coin.fund) (insured (num s d Coin.x) (num s d Coin.im) - there) ∧
+    num s' d Coin.relief = min (num s d Coin.relief) (num s d Coin.x / 1000) ∧ OnlyAt d [Coin.fund, Coin.relief] s s' := by
+  intro there
+  have part (x : UInt64) : (x / 1000).toNat = x.toNat / 1000 := UInt64.toNat_div x 1000
+  unfold trimFund at h
+  /- what the buffer has is read, and then the same happens with a market and without one -/
+  have hread : ∃ b : UInt64, b.toNat = there ∧ ((loadU64 d Coin.x >>= fun x => loadU64 d Coin.im >>= fun im =>
+      insuredOf x im >>= fun most => loadU64 d Coin.fund >>= fun fund => storeU64 d Coin.fund (lesser fund (minus most b)) >>= fun _ =>
+      loadU64 d Coin.relief >>= fun relief => storeU64 d Coin.relief (lesser relief (x / 1000))) s = .ok () s') := by
+    split at h <;> rename_i hm <;> obtain ⟨b, s1, h1, k1⟩ := bind_ok h
+    · obtain ⟨rfl, rfl⟩ := pure_ok h1
+      exact ⟨0, (ite_eq_left (beq_iff_eq.mp hm)).symm, k1⟩
+    · obtain ⟨hv, rfl⟩ := load_num h1
+      exact ⟨b, hv.symm.trans (ite_eq_right (mt beq_iff_eq.mpr hm)).symm, k1⟩
+  obtain ⟨b, hb, k1⟩ := hread
+  obtain ⟨x, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨hx, rfl⟩ := load_num h2
+  obtain ⟨im, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨him, rfl⟩ := load_num h3
+  obtain ⟨most, s4, h4, k4⟩ := bind_ok k3
+  obtain ⟨hmost, rfl⟩ := insuredOf_ok h4
+  obtain ⟨fund, s5, h5, k5⟩ := bind_ok k4
+  obtain ⟨hfund, rfl⟩ := load_num h5
+  obtain ⟨_, t, h6, k6⟩ := bind_ok k5
+  obtain ⟨w1, o1⟩ := store_ok h6 hd
+  obtain ⟨relief, t1, h7, k7⟩ := bind_ok k6
+  obtain ⟨hrelief, rfl⟩ := load_num h7
+  obtain ⟨w2, o2⟩ := store_ok k7 hd
+  refine ⟨?_, ?_, o1.trans o2⟩
+  · rw [o2.get hd (o := Coin.fund), w1, lesser_toNat, minus_toNat, hmost, hb, hfund, hx, him]
+  · rw [w2, lesser_toNat, part, ← hrelief, o1.get hd (o := Coin.relief), hx]
 
 /-! ## 7. What Core has -/
 
@@ -1343,17 +1574,231 @@ theorem releaseCoins_ok {d held : UInt64} (h : releaseCoins d held s = .ok () s'
       omega
     exact ⟨by omega, by omega, Nat.le_refl _, Nat.le_refl _, fun _ _ _ => rfl⟩
 
+/- Core has ended `held` contracts of the users' net longs at the price `mark`, and the vault sells the coins that it held for them. While
+the mark is not above the vault's exit price, the curve pays at least what these contracts are worth there, rounded down: they cost the
+vault nothing but Core's rounding. `hstock` is true while the vault still has these coins, and `hone` while a contract costs at least one
+lamport. -/
+theorem releaseCoins_free {d held : UInt64} (h : releaseCoins d held s = .ok () s') (hd : d.toNat < 2 ^ 63)
+    (hheld : held.toNat ≤ num s d Coin.netLong) (hstock : held.toNat * 10 ^ 4 ≤ num s d Coin.stock)
+    (hone : num s d Coin.y + num s d Coin.netLong * 10 ^ 4 ≤ num s d Coin.x * 10 ^ 10) {mark : Nat}
+    (hmark : mark ≤ exitAt (num s d Coin.x) (num s d Coin.y) (num s d Coin.netLong) 0) :
+    held.toNat * mark / 10 ^ 6 ≤ num s d Coin.x - num s' d Coin.x := by
+  unfold releaseCoins at h
+  split at h
+  · obtain ⟨n, s1, h1, k1⟩ := bind_ok h
+    obtain ⟨hn, _, e1⟩ := checkedMul64_ok h1
+    subst e1
+    obtain ⟨x, s2, h2, k2⟩ := bind_ok k1
+    obtain ⟨hx, e2⟩ := load_num h2
+    subst e2
+    obtain ⟨y, s3, h3, k3⟩ := bind_ok k2
+    obtain ⟨hy, e3⟩ := load_num h3
+    subst e3
+    obtain ⟨stock, s4, h4, k4⟩ := bind_ok k3
+    obtain ⟨hs, e4⟩ := load_num h4
+    subst e4
+    obtain ⟨c, s5, h5, k5⟩ := bind_ok k4
+    obtain ⟨_, _, _, _, e5⟩ := sellCoins_ok h5
+    subst e5
+    unfold putCurve at k5
+    obtain ⟨_, t1, g1, j1⟩ := bind_ok k5
+    obtain ⟨w1, _⟩ := store_ok g1 hd
+    obtain ⟨_, t2, g2, j2⟩ := bind_ok j1
+    obtain ⟨_, o2⟩ := store_ok g2 hd
+    obtain ⟨_, o3⟩ := store_ok j2 hd
+    have ex : num s' d Coin.x = c.x.toNat := (o3.get hd).trans ((o2.get hd).trans w1)
+    rw [hx, hy] at hone hmark
+    rw [hs] at hstock
+    rw [ex, hx]
+    exact exit_longs_free h5 (hn.trans rfl) hheld hstock hone hmark
+  · rename_i hz
+    have hz : held = 0 := Classical.not_not.mp (mt bne_iff_ne.mpr hz)
+    rw [hz, show (0 : UInt64).toNat = 0 from rfl, Nat.zero_mul, Nat.zero_div]
+    exact Nat.zero_le _
+
+/- How many coins the vault buys back for `gone` contracts of net shorts that ended at `mark`: all that it had sold for them, but no more
+than the curve gives for what they are worth at that price (the second claim), and one coin or more of those for sale stays. -/
+theorem backFor_ok {gone mark x y yEnd n : UInt64} (h : backFor gone mark x y yEnd s = .ok n s') :
+    let money := gone.toNat * mark.toNat / 10 ^ 6
+    n.toNat = min (min (gone.toNat * 10 ^ 4) (y.toNat * money / (x.toNat + money))) (y.toNat - yEnd.toNat - 1) ∧
+    n.toNat * (x.toNat + money) ≤ y.toNat * money ∧ s' = s := by
+  intro money
+  unfold backFor at h
+  obtain ⟨m, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨_, hm, e1⟩ := fl_ok h1
+  subst e1
+  obtain ⟨sum, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨hsum, _, e2⟩ := checkedAdd64_ok h2
+  subst e2
+  obtain ⟨most, s3, h3, k3⟩ := bind_ok k2
+  obtain ⟨_, hmost, e3⟩ := fl_ok h3
+  subst e3
+  obtain ⟨sold, s4, h4, k4⟩ := bind_ok k3
+  obtain ⟨hsold, _, e4⟩ := checkedMul64_ok h4
+  subst e4
+  obtain ⟨left, s5, h5, k5⟩ := bind_ok k4
+  obtain ⟨hleft, _, e5⟩ := checkedSub64_ok h5
+  subst e5
+  obtain ⟨rfl, e6⟩ := pure_ok k5
+  have hm : m.toNat = money := hm
+  rw [hsum, hm] at hmost
+  have hn : (lesser (lesser sold most) (minus left 1)).toNat =
+      min (min (gone.toNat * 10 ^ 4) (y.toNat * money / (x.toNat + money))) (y.toNat - yEnd.toNat - 1) := by
+    rw [lesser_toNat, lesser_toNat, minus_toNat, hsold, hmost, hleft]
+    rfl
+  refine ⟨hn, ?_, e6⟩
+  rw [hn]
+  exact Nat.le_trans (Nat.mul_le_mul_right _ (Nat.le_trans (Nat.min_le_left _ _) (Nat.min_le_right _ _))) (Nat.div_mul_le_self _ _)
+
+/- The vault buys `n` coins on the curve, no more than it had sold for `gone` contracts, and nothing else in the coin account changes. The
+curve gets no more money for them than these contracts are worth at the mark. Core brings that, but for what broke shorts could not pay.
+While the sale runs, the vault never ends it. The product of the reserves does not fall, and no coin gets lost. -/
+theorem takeBack_ok {d gone : UInt64} (h : takeBack d gone s = .ok () s') (hd : d.toNat < 2 ^ 63) :
+    ∃ n ≤ gone.toNat * 10 ^ 4, num s' d Coin.y + n = num s d Coin.y ∧ num s' d Coin.stock = num s d Coin.stock + n ∧
+      num s d Coin.x ≤ num s' d Coin.x ∧ num s' d Coin.x ≤ num s d Coin.x + gone.toNat * num s d Coin.mark / 10 ^ 6 ∧
+      (num s d Coin.yEnd < num s d Coin.y → num s d Coin.yEnd < num s' d Coin.y) ∧
+      num s d Coin.x * num s d Coin.y ≤ num s' d Coin.x * num s' d Coin.y ∧ OnlyAt d [Coin.x, Coin.y, Coin.stock] s s' := by
+  unfold takeBack at h
+  split at h
+  · obtain ⟨x, s1, h1, k1⟩ := bind_ok h
+    obtain ⟨hx, e1⟩ := load_num h1
+    subst e1
+    obtain ⟨y, s2, h2, k2⟩ := bind_ok k1
+    obtain ⟨hy, e2⟩ := load_num h2
+    subst e2
+    obtain ⟨mark, s3, h3, k3⟩ := bind_ok k2
+    obtain ⟨hmark, e3⟩ := load_num h3
+    subst e3
+    obtain ⟨yEnd, s4, h4, k4⟩ := bind_ok k3
+    obtain ⟨hend, e4⟩ := load_num h4
+    subst e4
+    obtain ⟨n, s5, h5, k5⟩ := bind_ok k4
+    obtain ⟨hn, hmost, e5⟩ := backFor_ok h5
+    subst e5
+    obtain ⟨stock, s6, h6, k6⟩ := bind_ok k5
+    obtain ⟨hstock, e6⟩ := load_num h6
+    subst e6
+    obtain ⟨c, s7, h7, k7⟩ := bind_ok k6
+    obtain ⟨hlt, hcx, hcy, hcs, e7⟩ := buyCoins_ok h7
+    subst e7
+    have hproduct : x.toNat * y.toNat ≤ c.x.toNat * c.y.toNat := by
+      rw [hcx, hcy]
+      exact product_after_out _ _ _ _ hlt rfl
+    unfold putCurve at k7
+    obtain ⟨_, t1, g1, j1⟩ := bind_ok k7
+    obtain ⟨w1, o1⟩ := store_ok g1 hd
+    obtain ⟨_, t2, g2, j2⟩ := bind_ok j1
+    obtain ⟨w2, o2⟩ := store_ok g2 hd
+    obtain ⟨w3, o3⟩ := store_ok j2 hd
+    have ex : num s' d Coin.x = c.x.toNat := (o3.get hd).trans ((o2.get hd).trans w1)
+    have ey : num s' d Coin.y = c.y.toNat := (o3.get hd).trans w2
+    rw [hx, hy, hmark, hend, hstock, ex, ey, w3]
+    generalize gone.toNat * mark.toNat / 10 ^ 6 = money at hn hmost ⊢
+    /- what the curve gets for `n` coins -/
+    have hcost : (x.toNat * n.toNat + (y.toNat - n.toNat) - 1) / (y.toNat - n.toNat) ≤ money := by
+      rw [ceil_le (by omega), Nat.mul_sub, Nat.mul_comm x.toNat, Nat.mul_comm money, Nat.mul_comm money]
+      rw [Nat.mul_add] at hmost
+      omega
+    exact ⟨n.toNat, by omega, by omega, hcs, hcx ▸ Nat.le_add_right _ _, hcx ▸ Nat.add_le_add_left hcost _, fun _ => by omega, hproduct,
+      (o1.trans o2).trans o3⟩
+  · obtain ⟨_, rfl⟩ := pure_ok h
+    exact ⟨0, Nat.zero_le _, rfl, rfl, Nat.le_refl _, Nat.le_add_right _ _, id, Nat.le_refl _, fun _ _ _ => rfl⟩
+
+private theorem fl_runs {a b d : UInt64} (hd : 0 < d.toNat) (h : a.toNat * b.toNat / d.toNat < 2 ^ 64) :
+    ∃ q : UInt64, fl a b d s = .ok q s ∧ q.toNat = a.toNat * b.toNat / d.toNat :=
+  ⟨UInt64.ofNat (a.toNat * b.toNat / d.toNat),
+    (LeanSVM.Math.mulDiv64_ok_iff ..).mpr ⟨hd, UInt64.toNat_ofNat_of_lt' h, rfl⟩, UInt64.toNat_ofNat_of_lt' h⟩
+
+private theorem add_runs {a b : UInt64} (h : a.toNat + b.toNat < 2 ^ 64) : checkedAdd64 a b s = .ok (a + b) s := by
+  rw [checkedAdd64_eq, ite_eq_left (by omega)]
+
+private theorem cl_runs {a b d : UInt64} (hd : 0 < d.toNat) (h : a.toNat * b.toNat / d.toNat + 1 < 2 ^ 64) :
+    ∃ q : UInt64, cl a b d s = .ok q s := by
+  obtain ⟨q, e1, v1⟩ := fl_runs (s := s) hd (show a.toNat * b.toNat / d.toNat < 2 ^ 64 by omega)
+  have e2 : checkedAdd64 q 1 s = .ok (q + 1) s := add_runs (by rw [v1]; exact h)
+  have h0 : (d != 0) = true := bne_iff_ne.mpr fun e => by
+    rw [e] at hd
+    exact absurd hd (by decide)
+  unfold fl at e1
+  unfold cl LeanSVM.Math.mulDiv64Ceil
+  simp only [bind_apply, require_apply, h0, ite_true]
+  split
+  · exact ⟨0, rfl⟩
+  · rw [bind_apply, e1]
+    dsimp only
+    split <;> split <;> first | exact ⟨_, rfl⟩ | exact ⟨_, e2⟩
+
+private theorem backFor_runs {gone mark x y yEnd : UInt64} (hx : 0 < x.toNat) (hend : yEnd.toNat ≤ y.toNat)
+    (hsum : x.toNat + gone.toNat * mark.toNat / 10 ^ 6 < 2 ^ 64) (hgone : gone.toNat * 10 ^ 4 < 2 ^ 64) :
+    ∃ n, backFor gone mark x y yEnd s = .ok n s := by
+  obtain ⟨money, e1, v1⟩ := fl_runs (s := s) (a := gone) (b := mark) (d := 1000000) (by decide)
+    (show gone.toNat * mark.toNat / 10 ^ 6 < 2 ^ 64 by omega)
+  have v1 : money.toNat = gone.toNat * mark.toNat / 10 ^ 6 := v1
+  have e2 := add_runs (s := s) (a := x) (b := money) (by omega)
+  have v2 : (x + money).toNat = x.toNat + money.toNat := add_toNat (by omega)
+  have hmost : y.toNat * money.toNat / (x + money).toNat ≤ y.toNat := Nat.div_le_of_le_mul (by
+    rw [v2, Nat.mul_comm]
+    exact Nat.mul_le_mul_right _ (Nat.le_add_left _ _))
+  obtain ⟨most, e3, _⟩ := fl_runs (s := s) (a := y) (b := money) (d := x + money) (by omega) (Nat.lt_of_le_of_lt hmost y.toNat_lt)
+  have e4 : checkedMul64 gone 10000 s = .ok (gone * 10000) s := by
+    rw [checkedMul64_eq, ite_eq_left (show gone.toNat * UInt64.toNat 10000 < 2 ^ 64 from hgone)]
+  have e5 : (checkedSub64 y yEnd : SolanaM UInt64) s = .ok (y - yEnd) s := by rw [checkedSub64_eq, ite_eq_left hend]
+  refine ⟨lesser (lesser (gone * 10000) most) (minus (y - yEnd) 1), ?_⟩
+  simp only [backFor, bind_apply, e1, e2, e3, e4, e5, pure_apply]
+
+/- To buy coins back never fails, so it cannot block `tend`: nothing overflows, and the curve keeps a coin. I4 gives `hend`, and the
+numbers of a coin are far below the limits of the last two. -/
+theorem takeBack_succeeds {d gone : UInt64} (hx : 0 < num s d Coin.x) (hy : 0 < num s d Coin.y)
+    (hend : num s d Coin.yEnd ≤ num s d Coin.y) (hsum : num s d Coin.x + gone.toNat * num s d Coin.mark / 10 ^ 6 < 2 ^ 63)
+    (hcoins : num s d Coin.stock + gone.toNat * 10 ^ 4 < 2 ^ 63) : ∃ t, takeBack d gone s = .ok () t := by
+  unfold takeBack
+  split
+  · unfold num at hx hy hend hsum hcoins
+    have load (o : UInt64) : loadU64 d o s = .ok (s.readU64 (d + o)) s := rfl
+    simp only [bind_apply, load]
+    generalize s.readU64 (d + Coin.x) = x at hx hsum ⊢
+    generalize s.readU64 (d + Coin.y) = y at hy hend ⊢
+    generalize s.readU64 (d + Coin.mark) = mark at hsum ⊢
+    generalize s.readU64 (d + Coin.yEnd) = yEnd at hend ⊢
+    obtain ⟨n, e1⟩ := backFor_runs (s := s) (gone := gone) (mark := mark) hx hend (by omega) (by omega)
+    obtain ⟨hn, hmost, _⟩ := backFor_ok e1
+    generalize gone.toNat * mark.toNat / 10 ^ 6 = money at hsum hn hmost
+    have hlt : n.toNat < y.toNat := by omega
+    have hcoins : n.toNat ≤ gone.toNat * 10 ^ 4 := by omega
+    have e2 : (checkedSub64 y n : SolanaM UInt64) s = .ok (y - n) s := by rw [checkedSub64_eq, ite_eq_left (Nat.le_of_lt hlt)]
+    have v2 : (y - n).toNat = y.toNat - n.toNat := sub_toNat (Nat.le_of_lt hlt)
+    have hcost : x.toNat * n.toNat ≤ money * (y.toNat - n.toNat) := by
+      rw [Nat.mul_sub, Nat.mul_comm x.toNat, Nat.mul_comm money, Nat.mul_comm money]
+      rw [Nat.mul_add] at hmost
+      omega
+    obtain ⟨cost, e3⟩ := cl_runs (s := s) (a := x) (b := n) (d := y - n) (by omega) (by
+      rw [v2]
+      have := Nat.div_le_of_le_mul (Nat.mul_comm money _ ▸ hcost)
+      omega)
+    obtain ⟨_, v3, _⟩ := cl_ok e3
+    rw [v2] at v3
+    have v3 : cost.toNat ≤ money := v3 ▸ (ceil_le (by omega)).mpr hcost
+    have e4 := add_runs (s := s) (a := x) (b := cost) (by omega)
+    have e5 := add_runs (s := s) (a := s.readU64 (d + Coin.stock)) (b := n) (by omega)
+    simp only [e1, load, buyCoins, bind_apply, e2, e3, e4, e5, pure_apply]
+    exact ⟨_, rfl⟩
+  · exact ⟨s, rfl⟩
+
 /- Step 1: the coin's numbers become Core's. The vault's position is the one in Core, and all other contracts there belong to
-the users. The coins of longs that Core has closed because they were broke go back to the curve. The two accounts do not
-overlap. -/
+the users. The coins of longs that Core has closed because they were broke go back to the curve. For shorts that it has closed the vault
+buys coins back, and the curve gets no more for them than what they are worth at the mark. After the end of the market these are all net
+shorts, and then there are none for which a buyer would have to pay. The two accounts do not overlap. -/
 theorem sync_ok {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat < 2 ^ 63) (hm : m.toNat < 2 ^ 63)
     (hapart : m.toNat + Market.size.toNat ≤ d.toNat ∨ d.toNat + Coin.size.toNat ≤ m.toNat) :
     ∃ short long : UInt64, position m p s = .ok (short, long) s ∧
-      num s' d Coin.netLong = short.toNat ∧ num s' d Coin.netShort = long.toNat ∧
+      num s' d Coin.netLong = short.toNat ∧ (Live s m → num s' d Coin.netShort = long.toNat) ∧
+      (¬ Live s m → num s' d Coin.netShort = 0) ∧
       num s' d Coin.longs = (if m = 0 then 0 else num s m Market.oiLong - long.toNat) ∧
       num s' d Coin.shorts = (if m = 0 then 0 else num s m Market.oiShort - short.toNat) ∧
       num s d Coin.x * num s d Coin.y ≤ num s' d Coin.x * num s' d Coin.y ∧
       num s' d Coin.y + num s' d Coin.stock = num s d Coin.y + num s d Coin.stock ∧
+      num s' d Coin.x ≤ num s d Coin.x + (num s d Coin.netShort - num s' d Coin.netShort) * num s d Coin.mark / 10 ^ 6 ∧
+      (num s d Coin.yEnd < num s d Coin.y → num s d Coin.yEnd < num s' d Coin.y) ∧
       OnlyAt d [Coin.x, Coin.y, Coin.stock, Coin.netLong, Coin.netShort, Coin.longs, Coin.shorts] s s' := by
   have size : Market.size.toNat = 472 := rfl
   rw [size] at hapart
@@ -1362,11 +1807,34 @@ theorem sync_ok {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat < 
   obtain ⟨_, e1⟩ := position_ok h1
   subst e1
   refine ⟨short, long, h1, ?_⟩
-  obtain ⟨net, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨live, s0, h0, k0⟩ := bind_ok k1
+  obtain ⟨hlive, e0⟩ := isLive_ok h0
+  subst e0
+  dsimp only at k0
+  generalize hstill : (if (live == 1) = true then long else 0) = still at k0
+  have hnet : (Live s0 m → still.toNat = long.toNat) ∧ (¬ Live s0 m → still.toNat = 0) := by
+    rw [← hstill]
+    rcases hlive with ⟨rfl, hl⟩ | ⟨rfl, hl⟩
+    · exact ⟨fun _ => rfl, fun hn => absurd hl hn⟩
+    · exact ⟨fun hn => absurd hn hl, fun _ => rfl⟩
+  obtain ⟨net, s2, h2, k2⟩ := bind_ok k0
   obtain ⟨_, e2⟩ := load_num h2
   subst e2
-  obtain ⟨_, t1, g1, k3⟩ := bind_ok k2
-  obtain ⟨c1, c2, c3, _, o1⟩ := releaseCoins_ok g1 hd
+  obtain ⟨_, t1, g1, j1⟩ := bind_ok k2
+  obtain ⟨c1, c2, c3, c4, o1⟩ := releaseCoins_ok g1 hd
+  obtain ⟨net', t0, g0, j2⟩ := bind_ok j1
+  obtain ⟨hgone, e3⟩ := load_num g0
+  subst e3
+  obtain ⟨_, u, gu, k3⟩ := bind_ok j2
+  /- what the vault buys back -/
+  obtain ⟨n, _, b1, b2, _, b3, b4, b5, o2⟩ := takeBack_ok gu hd
+  rw [minus_toNat, ← hgone, o1.get hd (o := Coin.netShort), o1.get hd (o := Coin.mark)] at b3
+  rw [o1.get hd (o := Coin.yEnd)] at b4
+  have r1 := Nat.le_trans c3 b5
+  have r2 : num u d Coin.y + num u d Coin.stock = num s2 d Coin.y + num s2 d Coin.stock := by omega
+  have r3 : num u d Coin.x ≤ num s2 d Coin.x + (num s2 d Coin.netShort - still.toNat) * num s2 d Coin.mark / 10 ^ 6 := by omega
+  have r4 : num s2 d Coin.yEnd < num s2 d Coin.y → num s2 d Coin.yEnd < num u d Coin.y := fun hy => b4 (by omega)
+  have o1 := o1.trans o2
   obtain ⟨_, t2, g2, k4⟩ := bind_ok k3
   obtain ⟨w2, o2⟩ := store_ok g2 hd
   obtain ⟨_, t3, g3, k5⟩ := bind_ok k4
@@ -1374,19 +1842,22 @@ theorem sync_ok {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat < 
   have o := (o1.trans o2).trans o3
   have done {a b : UInt64} {t4 : SvmState} (g4 : storeU64 d Coin.longs a t3 = .ok () t4)
       (g5 : storeU64 d Coin.shorts b t4 = .ok () s') :
-      num s' d Coin.netLong = short.toNat ∧ num s' d Coin.netShort = long.toNat ∧ num s' d Coin.longs = a.toNat ∧
+      num s' d Coin.netLong = short.toNat ∧ num s' d Coin.netShort = still.toNat ∧ num s' d Coin.longs = a.toNat ∧
       num s' d Coin.shorts = b.toNat ∧ num s2 d Coin.x * num s2 d Coin.y ≤ num s' d Coin.x * num s' d Coin.y ∧
       num s' d Coin.y + num s' d Coin.stock = num s2 d Coin.y + num s2 d Coin.stock ∧
+      num s' d Coin.x ≤ num s2 d Coin.x + (num s2 d Coin.netShort - num s' d Coin.netShort) * num s2 d Coin.mark / 10 ^ 6 ∧
+      (num s2 d Coin.yEnd < num s2 d Coin.y → num s2 d Coin.yEnd < num s' d Coin.y) ∧
       OnlyAt d [Coin.x, Coin.y, Coin.stock, Coin.netLong, Coin.netShort, Coin.longs, Coin.shorts] s2 s' := by
     obtain ⟨w4, o4⟩ := store_ok g4 hd
     obtain ⟨w5, o5⟩ := store_ok g5 hd
     have o' := ((o2.trans o3).trans o4).trans o5
-    refine ⟨(o5.get hd).trans ((o4.get hd).trans ((o3.get hd).trans w2)), (o5.get hd).trans ((o4.get hd).trans w3),
-      (o5.get hd).trans w4, w5, ?_, ?_, (o.trans o4).trans o5⟩
-    · rw [o'.get hd (o := Coin.x), o'.get hd (o := Coin.y)]
-      exact c3
-    · rw [o'.get hd (o := Coin.y), o'.get hd (o := Coin.stock), c1, c2]
-      omega
+    have ex : num s' d Coin.x = num u d Coin.x := o'.get hd
+    have ey : num s' d Coin.y = num u d Coin.y := o'.get hd
+    have es : num s' d Coin.stock = num u d Coin.stock := o'.get hd
+    have en : num s' d Coin.netShort = still.toNat := (o5.get hd).trans ((o4.get hd).trans w3)
+    rw [ex, ey, es, en]
+    exact ⟨(o5.get hd).trans ((o4.get hd).trans ((o3.get hd).trans w2)), rfl, (o5.get hd).trans w4, w5, r1, r2, r3, r4,
+      ((o.trans o4).trans o5).mono⟩
   split at k5
   · rename_i hz
     have hz := beq_iff_eq.mp hz
@@ -1397,7 +1868,8 @@ theorem sync_ok {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat < 
     rw [CPI.zeroWords, dite_eq_left (by decide)] at k7
     obtain ⟨_, rfl⟩ := pure_ok k7
     obtain ⟨r1, r2, r3, r4, r5⟩ := done g4 g5
-    exact ⟨r1, r2, by rw [ite_eq_left hz]; exact r3, by rw [ite_eq_left hz]; exact r4, r5⟩
+    exact ⟨r1, fun hl => r2.trans (hnet.1 hl), fun hn => r2.trans (hnet.2 hn), by rw [ite_eq_left hz]; exact r3,
+      by rw [ite_eq_left hz]; exact r4, r5⟩
   · rename_i hz
     have hz := mt beq_iff_eq.mpr hz
     obtain ⟨oiLong, t4, g4, k6⟩ := bind_ok k5
@@ -1414,22 +1886,26 @@ theorem sync_ok {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat < 
     have l2 : num t6 m Market.oiShort = num s2 m Market.oiShort :=
       (o.trans o4).other (by rw [show Market.oiShort.toNat = 328 from rfl]; omega)
         (by rw [show Market.oiShort.toNat = 328 from rfl]; omega)
-    refine ⟨r1, r2, ?_, ?_, r5⟩
+    refine ⟨r1, fun hl => r2.trans (hnet.1 hl), fun hn => r2.trans (hnet.2 hn), ?_, ?_, r5⟩
     · rw [ite_eq_right hz, r3, minus_toNat, ← hlong, l1]
     · rw [ite_eq_right hz, r4, minus_toNat, ← hshort, l2]
 
-/- After step 1 the difference between the longs and the shorts of the users is what the vault holds (I5), the vault is on
-one side only (I6), and its position is not larger than the larger side of the users. In Core every long has a short, so both
+/- After step 1 the difference between the longs and the shorts of the users is what the vault holds, while the market is open (I5). The
+vault is on one side only (I6), and its position is not larger than the larger side of the users. In Core every long has a short, so both
 sides have the same number of contracts, and the vault's units are a part of all units of its side. -/
 theorem sync_sides {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat < 2 ^ 63) (hm : m.toNat < 2 ^ 63)
     (hapart : m.toNat + Market.size.toNat ≤ d.toNat ∨ d.toNat + Coin.size.toNat ≤ m.toNat)
     (hoi : num s m Market.oiLong = num s m Market.oiShort)
     (hlong : s.readU8 (p + Portfolio.side) = 1 → num s p Portfolio.raw ≤ num s m Market.rawLong)
     (hshort : s.readU8 (p + Portfolio.side) = 2 → num s p Portfolio.raw ≤ num s m Market.rawShort) :
-    num s' d Coin.longs + num s' d Coin.netShort = num s' d Coin.shorts + num s' d Coin.netLong ∧
+    (Live s m → num s' d Coin.longs + num s' d Coin.netShort = num s' d Coin.shorts + num s' d Coin.netLong) ∧
     (num s' d Coin.netLong = 0 ∨ num s' d Coin.netShort = 0) ∧
     num s' d Coin.netLong + num s' d Coin.netShort ≤ both s' d := by
-  obtain ⟨short, long, hp, h1, h2, h3, h4, _⟩ := sync_ok h hd hm hapart
+  obtain ⟨short, long, hp, h1, hopen, hover, h3, h4, _⟩ := sync_ok h hd hm hapart
+  have h2 : num s' d Coin.netShort ≤ long.toNat := by
+    by_cases hl : Live s m
+    · exact Nat.le_of_eq (hopen hl)
+    · exact hover hl ▸ Nat.zero_le _
   obtain ⟨hside, _⟩ := position_ok hp
   have hone : short.toNat = 0 ∨ long.toNat = 0 := by
     rcases hside with ⟨h, _⟩ | ⟨_, _, _, h⟩ | ⟨_, _, h, _⟩
@@ -1437,12 +1913,12 @@ theorem sync_sides {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat
     · exact .inr h
     · exact .inl h
   unfold both
-  rw [h1, h2, h3, h4]
+  rw [h1, h3, h4]
   by_cases hz : m = 0
   · have hnone : ¬ HasPlace s m p := fun hn => hn.1 hz
     rcases hside with ⟨a, b⟩ | ⟨hn, _⟩ | ⟨hn, _⟩
-    · rw [ite_eq_left hz, ite_eq_left hz, a, b]
-      omega
+    · rw [ite_eq_left hz, ite_eq_left hz]
+      exact ⟨fun hl => by rw [hopen hl]; omega, by omega, by omega⟩
     · exact absurd hn hnone
     · exact absurd hn hnone
   · have hs : short.toNat ≤ num s m Market.oiShort := by
@@ -1458,6 +1934,6 @@ theorem sync_sides {d m p : UInt64} (h : sync d m p s = .ok () s') (hd : d.toNat
       · rw [h]
         exact contracts_le (hlong hs)
     rw [ite_eq_right hz, ite_eq_right hz]
-    omega
+    exact ⟨fun hl => by rw [hopen hl]; omega, by omega, by omega⟩
 
 end Pad.Proofs

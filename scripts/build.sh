@@ -7,8 +7,9 @@
 #   wsl -e bash scripts/build.sh proofs        checks every proof about the pad
 #   wsl -e bash scripts/build.sh check         only type checks the pad
 #
-# With --certify Lean's own kernel checks that the machine code does what the Lean program says. That is what takes the time: one to ten
-# minutes for the pad and up to 35 for the core, with 2 to 5 GB of memory. If a certificate is missing there is no .so.
+# With --certify the compiler checks that the machine code does what the Lean program says. Its checkers are proven correct in Lean and
+# run as native code. That is what takes the time: 3 to 25 minutes for the pad and up to 35 for the core. It needs up to 6 GB of memory.
+# If a check fails there is no .so.
 set -euo pipefail
 export PATH="$HOME/.elan/bin:$PATH"
 what="${1:-pad}" network="${2:-local}"

@@ -2,8 +2,9 @@
 
 import Link from "next/link";
 import { useMemo, useState, type ReactNode } from "react";
-import { age, compactDollars, percent } from "@/lib/format";
+import { age, dollars, figure, percent, sol } from "@/lib/format";
 import { IS_OPEN } from "@/lib/network";
+import { SITE_TAGLINE } from "@/lib/site";
 import { useNow } from "./hooks";
 import { Plate } from "./Plate";
 import { filled, type CoinRow } from "./types";
@@ -19,9 +20,11 @@ const ORDERS = [
 const WALL = "grid grid-cols-2 gap-x-5 gap-y-9 sm:grid-cols-3 sm:gap-x-8 md:grid-cols-4 lg:grid-cols-5";
 
 /// All coins as plates on a wall.
-export function Board({ coins, failed, onRetry, retrying }: {
+export function Board({ coins, usd, failed, onRetry, retrying }: {
   /// Newest first. Undefined until the first answer.
   coins?: CoinRow[];
+  /// What one SOL costs in dollars, if known.
+  usd?: number;
   failed?: boolean;
   onRetry?: () => void;
   retrying?: boolean;
@@ -43,12 +46,12 @@ export function Board({ coins, failed, onRetry, retrying }: {
     <>
       <div className="grid grid-cols-1 items-center gap-10 pb-12 pt-6 lg:grid-cols-[minmax(0,1fr)_31rem] lg:pb-14 lg:pt-2">
         <div>
-          <h1 className="font-display text-[clamp(2.75rem,1.6rem+4.4vw,4.5rem)] leading-[1.02]">Launch a coin. Long it or short it from the first minute.</h1>
+          <h1 className="font-display text-[clamp(2.75rem,1.6rem+4.4vw,4.5rem)] leading-[1.02]">{SITE_TAGLINE}</h1>
           <Link href="/launch" className={`${BUTTON.primary} mt-8 h-12 px-8 text-[1.0625rem]`}>
             Launch a coin
           </Link>
         </div>
-        <Large coin={useMemo(() => largest(coins), [coins])} empty={coins?.length === 0} />
+        <Large coin={useMemo(() => largest(coins), [coins])} usd={usd} empty={coins?.length === 0} />
       </div>
 
       {failed && (
@@ -83,7 +86,7 @@ export function Board({ coins, failed, onRetry, retrying }: {
         {shown.map((c) => (
           // The padding leaves room for the shadow: what is skipped while it is out of sight is also cut at its edge.
           <li key={c.mint} className="-mx-4 px-4 [contain-intrinsic-size:auto_17rem] [content-visibility:auto]">
-            <Hung coin={c} now={now} />
+            <Hung coin={c} usd={usd} now={now} />
           </li>
         ))}
       </ul>
@@ -92,10 +95,12 @@ export function Board({ coins, failed, onRetry, retrying }: {
   );
 }
 
-const plateOf = (c: CoinRow) => ({ address: c.mint, symbol: c.symbol, picture: c.picture, sold: c.sold, longs: filled(c.longs), shorts: filled(c.shorts), closed: c.closed });
+const plateOf = ({ mint: address, symbol, picture, sold, longs, shorts, closed }: CoinRow) => {
+  return { address, symbol, picture, sold, longs: filled(longs), shorts: filled(shorts), closed };
+};
 
 /// One coin on the wall. The corners that a round plate leaves free hold what stands on its rim.
-function Hung({ coin: c, now }: { coin: CoinRow; now: number }) {
+function Hung({ coin: c, usd, now }: { coin: CoinRow; usd?: number; now: number }) {
   return (
     <Link href={`/coin/${c.mint}`} className="group block text-center">
       <span className="relative block">
@@ -109,21 +114,22 @@ function Hung({ coin: c, now }: { coin: CoinRow; now: number }) {
           </Corner>
         )}
         {c.shorts.open > 0n && (
-          <Corner at="-bottom-1 left-0" name="Shorts" tone="text-down">
-            {compactDollars(c.shorts.open)}
+          <Corner at="-bottom-1 left-0" name="Shorts in SOL" tone="text-down">
+            {figure(c.shorts.open)}
           </Corner>
         )}
         {c.longs.open > 0n && (
-          <Corner at="-bottom-1 right-0" name="Longs" tone="text-up">
-            {compactDollars(c.longs.open)}
+          <Corner at="-bottom-1 right-0" name="Longs in SOL" tone="text-up">
+            {figure(c.longs.open)}
           </Corner>
         )}
       </span>
       <span className="mt-3 block text-balance break-words font-display text-[1.5rem] leading-[1.1]">{c.name}</span>
       <span className="num mt-0.5 flex justify-center gap-x-2.5 font-semibold">
-        {compactDollars(c.value)}
+        {sol(c.value)}
         <span className={toneOf(c.change)}>{percent(c.change)}</span>
       </span>
+      {usd !== undefined && <span className="num block text-[0.9375rem] leading-snug text-ink-3">{dollars(c.value, usd)}</span>}
     </Link>
   );
 }
@@ -143,7 +149,7 @@ function largest(coins?: CoinRow[]): CoinRow | undefined {
 }
 
 /// One plate at full size beside the headline. With its words it also shows how the small ones are read.
-function Large({ coin: c, empty }: { coin?: CoinRow; empty?: boolean }) {
+function Large({ coin: c, usd, empty }: { coin?: CoinRow; usd?: number; empty?: boolean }) {
   if (!IS_OPEN) return <Plate address="percolean" sold={1} fresh className="mx-auto w-72 lg:w-full lg:max-w-[25rem]" />;
   if (empty) {
     return (
@@ -161,8 +167,9 @@ function Large({ coin: c, empty }: { coin?: CoinRow; empty?: boolean }) {
       <Plate {...plateOf(c)} fresh className="mx-auto max-w-[23rem]" />
       <span className="absolute left-0 top-0 max-w-36 break-words font-display text-[1.75rem] leading-[1.05]">{c.name}</span>
       <span className="num absolute right-0 top-0 text-right font-semibold leading-snug">
-        <span className="block text-[1.25rem]">{compactDollars(c.value)}</span>
+        <span className="block text-[1.25rem]">{sol(c.value)}</span>
         <span className={toneOf(c.change)}>{percent(c.change)}</span>
+        {usd !== undefined && <span className="block text-[0.9375rem] font-medium text-ink-3">{dollars(c.value, usd)}</span>}
       </span>
       <Side className="bottom-0 left-0 text-down" name="Shorts" side={c.shorts} />
       <Side className="bottom-0 right-0 text-right text-up" name="Longs" side={c.longs} />
@@ -174,8 +181,8 @@ function Side({ className, name, side }: { className: string; name: string; side
   return (
     <span className={`num absolute leading-snug ${className}`}>
       <span className="block font-semibold">{name}</span>
-      <span className="block text-[1.25rem] font-semibold">{compactDollars(side.open)}</span>
-      <span className="block text-[0.9375rem] text-ink-3">of {compactDollars(side.open + side.room)}</span>
+      <span className="block text-[1.25rem] font-semibold">{figure(side.open)}</span>
+      <span className="block text-[0.9375rem] text-ink-3">of {sol(side.open + side.room)}</span>
     </span>
   );
 }

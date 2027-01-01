@@ -78,14 +78,16 @@ the matcher account and the vault as the maker. Returns the reduce flag of the o
   if reduce == 1 then return asked
   let p := AccountView.dataPtr maker
   let money ← checkedAdd64 (← loadU64 p Portfolio.capital) (← loadU64 p Portfolio.locked)
-  let carry ← means money (← loadU64 d Coin.im) (← loadU64 ix Request.mark)
+  let mark ← loadU64 ix Request.mark
+  let carry ← means money (← loadU64 d Coin.im) mark
   let y ← loadU64 d Coin.y
-  let yEnd ← loadU64 d Coin.yEnd
-  let cap ← limitOf y yEnd (← loadU64 d Coin.lp) (← loadU64 d (if buys == 1 then Coin.maxLong else Coin.maxShort))
+  let cap ← limitOf (← loadU64 d Coin.x) y (← loadU64 d Coin.lp) mark
+    (← loadU64 d (if buys == 1 then Coin.maxLong else Coin.maxShort))
   let longs ← loadU64 d Coin.longs
   let shorts ← loadU64 d Coin.shorts
-  if buys == 1 then longSize asked y yEnd cap (carries carry shorts) longs
-  else shortSize asked cap (carries carry longs) (← loadU64 d Coin.stock) longs shorts
+  let can ← carries carry (if buys == 1 then shorts else longs) y ((← loadU64 d Coin.im) - (← loadU64 d Coin.mm))
+  if buys == 1 then longSize asked y (← loadU64 d Coin.yEnd) cap can longs
+  else shortSize asked cap can (← loadU64 d Coin.stock) longs shorts
 
 /- The open positions of all users, and the vault's own, after a fill. -/
 @[noinline] def book (d q buys reduce : UInt64) : SolanaM Unit := do
@@ -104,29 +106,81 @@ the matcher account and the vault as the maker. Returns the reduce flag of the o
     storeU64 d Coin.netShort s
     if reduce == 1 then storeU64 d Coin.longs (minus longs q) else storeU64 d Coin.shorts (shorts + q)
 
-/- A fill of `q` contracts happened. The creator and the protocol are owed their parts of the spread. Returns the price. -/
-@[noinline] def filled (d q price fair : UInt64) : SolanaM UInt64 := do
-  let earned ← fl q (if fair ≤ price then price - fair else fair - price) 1000000
+/- A fill of `q` contracts happened that is `better` for the vault than the fair price. The creator and the protocol are owed their parts
+of that. Of the rest half goes into the fund and a quarter into `relief`. -/
+@[noinline] def filled (d q better : UInt64) : SolanaM Unit := do
+  let earned ← fl q better 1000000
   let creator ← fl earned (← loadU64 d Coin.spreadCreator) 10000
   let protocol ← fl earned (← loadU64 d Coin.spreadProtocol) 10000
   storeU64 d Coin.creatorOwed (← checkedAdd64 (← loadU64 d Coin.creatorOwed) creator)
   storeU64 d Coin.protocolOwed (← checkedAdd64 (← loadU64 d Coin.protocolOwed) protocol)
-  return price
+  addFund d (earned - creator - protocol)
 
-/- The vault's trade on the curve for `q` contracts. Returns the price. -/
-@[noinline] def trade (d q mark buys : UInt64) : SolanaM UInt64 := do
+/- Core refuses a fill that is further from the mark than its band. That happens to somebody who closes a position of the smaller side while
+the larger one has very many of the curve's coins. He gets `edge`, the last price that Core takes, and `relief` pays the vault what a
+contract is `worse` for it than the fair price. If that is not enough, the price stays `p`, and Core refuses the order. -/
+@[noinline] def atEdge (d q p edge worse better : UInt64) : SolanaM UInt64 := do
+  let cost ← cl q worse 1000000
+  let relief ← loadU64 d Coin.relief
+  if relief < cost then return p
+  storeU64 d Coin.relief (relief - cost)
+  filled d q better
+  return edge
+
+/- The vault's exit price before a fill. A new position has to wait while the mark is far from it. Who only reduces a position need not
+wait. -/
+@[noinline] def exitNow (d mark buys reduce : UInt64) : SolanaM UInt64 := do
+  let exit ← exitPrice (← loadU64 d Coin.x) (← loadU64 d Coin.y) (← loadU64 d Coin.netLong) (← loadU64 d Coin.netShort)
+  let far ← tooFar mark exit (← loadU64 d Coin.step) buys
+  SolanaM.require (reduce == 1 || far == 0) E.far
+  return exit
+
+/- 1 if `relief` may pay for this order: it only reduces, and the curve has not run away from the mark by more than four steps. If it has,
+the mark comes closer with every slot, and the order can wait for it. A purchase of a cent does not make that difference. -/
+@[noinline] def nearNow (d mark exit buys reduce : UInt64) : SolanaM UInt64 := do
+  let step ← loadU64 d Coin.step
+  let far ← tooFar exit mark step buys
+  return if reduce == 1 && far == 0 then 1 else 0
+
+/- What the vault has in Core above what it must have there with the open positions in the coin account (SPEC 4). -/
+@[noinline] def spareAt (d : Ptr) (maker : AccountView) (mark : UInt64) : SolanaM UInt64 := do
+  let p := AccountView.dataPtr maker
+  let money ← checkedAdd64 (← loadU64 p Portfolio.capital) (← loadU64 p Portfolio.locked)
+  let longs ← loadU64 d Coin.longs
+  let shorts ← loadU64 d Coin.shorts
+  let must ← marginOf (larger longs shorts) mark (rateOf longs shorts (← loadU64 d Coin.im) (← loadU64 d Coin.mm))
+  return minus money must
+
+/- The vault's trade on the curve for `q` contracts. Returns the price. Of `spare` the vault can pay what a price costs it that is better
+for the trader than the mark. If `near` is 1, the order only reduces, and `relief` may pay for Core's band. -/
+@[noinline] def trade (d q mark exit spare buys near : UInt64) : SolanaM UInt64 := do
   let x ← loadU64 d Coin.x
   let y ← loadU64 d Coin.y
+  let band := (← loadU64 d Coin.im) - (← loadU64 d Coin.mm)
   let stock ← loadU64 d Coin.stock
   let spread ← loadU64 d Coin.spread
+  let far ← fl mark band 10000
   if buys == 1 then
-    let fill ← fillBuy x y (← loadU64 d Coin.yEnd) stock q mark spread
-    putCurve d fill.after
-    filled d q fill.price fill.fair
+    let cover ← coverBuy x y (← loadU64 d Coin.yEnd) stock q
+    putCurve d cover.after
+    let most ← fairBuy cover.average mark exit band
+    let fair ← payable q (minus mark most) most mark spare
+    let p ← cl fair (10000 + spread) 10000
+    let edge ← checkedAdd64 mark far
+    if near == 1 && edge < p then return (← atEdge d q p edge (minus fair edge) (minus edge fair))
+    filled d q (p - fair)
+    return p
   else
-    let fill ← fillSell x y stock q mark spread
-    putCurve d fill.after
-    filled d q fill.price fill.fair
+    let cover ← coverSell x y stock q
+    putCurve d cover.after
+    let most ← fairSell cover.average mark exit band
+    let fair ← payable q (minus most mark) most mark spare
+    let p ← fl fair (10000 - spread) 10000
+    SolanaM.require (p > 0) E.limit
+    let edge := minus mark far
+    if near == 1 && p < edge then return (← atEdge d q p edge (minus edge fair) (minus fair edge))
+    filled d q (fair - p)
+    return p
 
 /- Op 2, called by Core. -/
 @[noinline] def quote (accs ix prog : Ptr) : SolanaM Unit := do
@@ -138,8 +192,11 @@ the matcher account and the vault as the maker. Returns the reduce flag of the o
   let buys := (← loadU8 ix Request.buys).toUInt64
   let q ← sizeOf d maker ix buys reduce
   SolanaM.require (q > 0) E.limit
-  let p ← trade d q (← loadU64 ix Request.mark) buys
+  let mark ← loadU64 ix Request.mark
+  let exit ← exitNow d mark buys reduce
   book d q buys reduce
+  let spare ← spareAt d maker mark
+  let p ← trade d q mark exit spare buys (← nearNow d mark exit buys reduce)
   storeU64 d Coin.seq ((← loadU64 d Coin.seq) + 1)
   storeU64 d Coin.header 1413829197 /- "MRET", status 0 -/
   storeU64 d Coin.request (← loadU64 ix Request.number)

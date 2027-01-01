@@ -1,6 +1,8 @@
 export * as actions from "./actions.ts";
 export * as core from "./core.ts";
 export * as pad from "./pad.ts";
+export * as raydium from "./raydium.ts";
+export * as venues from "./venues.ts";
 export * from "./addresses.ts";
 export * from "./errors.ts";
 export * from "./events.ts";

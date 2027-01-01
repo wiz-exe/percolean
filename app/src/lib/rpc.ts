@@ -1,5 +1,5 @@
-/// How a page asks the chain: through `/api/rpc` of this site. The address of the node stays on the server, and what many visitors ask at the same
-/// time is asked once.
+/// How a page asks the chain: through `/api/rpc` of this site. The address of the node stays on the server, and what many visitors ask at
+/// the same time is asked once.
 
 /// What a page reads, and for how many seconds an answer may be used again. These go out as GET, so that the CDN can answer them.
 export const READS = {

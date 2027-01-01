@@ -3,19 +3,14 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   type AddressLookupTableAccount,
-  type Addresses,
   Connection,
   Keypair,
   type PublicKey,
   SYSTEM_PROGRAM,
   type Sent,
-  TOKEN_PROGRAM,
   type TransactionInstruction,
   call,
-  createTokens,
   pack,
-  readTrader,
-  s,
   send,
   w,
   ws,
@@ -28,8 +23,8 @@ process.on("uncaughtException", (problem) => {
 });
 
 export const NETWORK_FILE = new URL("../../networks/local.json", import.meta.url);
-/** `usdc` and `table` are there after `setup.ts`. */
-type Network = { rpc: string; pad: string; core: string; admin: string; usdc?: string; table?: string; note: string };
+/** `table` is empty until `setup.ts` has made one. */
+type Network = { rpc: string; pad: string; core: string; admin: string; table: string; note: string };
 export const network = JSON.parse(readFileSync(NETWORK_FILE, "utf8")) as Network;
 
 /** If the computer has much to do, some new connections from Windows into WSL hang. All that is asked here can be asked twice. */
@@ -54,8 +49,6 @@ export const keyOf = (name: string): Keypair =>
 
 /** Owns all SOL of a new chain. */
 export const admin = keyOf("admin");
-/** Makes the dollars, and could freeze them, as Circle can. */
-export const issuer = keyOf("usdc");
 
 /** Sends as the first key. The others sign as well. */
 export async function sendAs(
@@ -78,25 +71,13 @@ export async function sendAs(
   throw new Error([`${sentence} (${code})`, ...logs].join("\n"));
 }
 
-const payLamports = (from: PublicKey, to: PublicKey, lamports: bigint) =>
-  call(SYSTEM_PROGRAM, [ws(from), w(to)], pack(2, 0, 0, 0, lamports));
+const pay = (from: PublicKey, to: PublicKey, lamports: bigint) => call(SYSTEM_PROGRAM, [ws(from), w(to)], pack(2, 0, 0, 0, lamports));
 
-const mintTo = (mint: PublicKey, to: PublicKey, amount: bigint) =>
-  call(TOKEN_PROGRAM, [w(mint), w(to), s(issuer.publicKey)], pack(7, amount));
-
-/** Fills a wallet up to this much SOL and USDC. */
-export async function fund(at: Addresses, wallet: Keypair, sol: bigint, dollars: bigint): Promise<void> {
-  const user = wallet.publicKey;
-  const { lamports, usdc } = await readTrader(rpc, at, user);
-  const missing = (wanted: bigint, has: bigint) => (wanted > has ? wanted - has : 0n);
-  const [lamportsMissing, usdcMissing] = [missing(sol * 10n ** 9n, lamports), missing(dollars * 10n ** 6n, usdc ?? 0n)];
-  if (lamportsMissing === 0n && usdcMissing === 0n) return;
-  await sendAs(
-    [admin, issuer, wallet],
-    [
-      payLamports(admin.publicKey, user, lamportsMissing),
-      createTokens(at, { owner: user, mint: at.quoteMint }),
-      mintTo(at.quoteMint, at.tokens(user, at.quoteMint), usdcMissing),
-    ],
-  );
+/** Fills wallets up to this much SOL. */
+export async function fund(sol: bigint, ...wallets: readonly Keypair[]): Promise<void> {
+  const keys = wallets.map((one) => one.publicKey);
+  const has = await rpc.getMultipleAccountsInfo(keys);
+  const missing = has.map((account) => sol * 10n ** 9n - BigInt(account?.lamports ?? 0));
+  const payments = keys.flatMap((key, n) => (missing[n]! > 0n ? [pay(admin.publicKey, key, missing[n]!)] : []));
+  if (payments.length > 0) await sendAs([admin], payments);
 }

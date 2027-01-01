@@ -5,7 +5,7 @@
  * The shape of the builders comes from percolator-cli's src/next/core.ts (Apache-2.0), rewritten for revision 180dce3e.
  */
 import type { AccountMeta, PublicKey, TransactionInstruction } from "@solana/web3.js";
-import { type Addresses, INSTRUCTIONS_SYSVAR, TOKEN_PROGRAM } from "./addresses.ts";
+import { type Addresses, INSTRUCTIONS_SYSVAR, SOL_MINT, TOKEN_PROGRAM } from "./addresses.ts";
 import type { Portfolio } from "./layout.ts";
 import { call, pack, r, s, w, ws } from "./wire.ts";
 
@@ -22,7 +22,7 @@ export function marketsOf(portfolios: readonly Portfolio[], ...also: MarketRef[]
 export const EVERYTHING = 2n ** 64n - 1n;
 
 function pay(at: Addresses, place: PublicKey, signer: PublicKey, tokens: PublicKey): AccountMeta[] {
-  return [r(at.dex), w(place), s(signer), w(tokens), r(at.quoteMint), w(at.coreVault), r(TOKEN_PROGRAM)];
+  return [r(at.dex), w(place), s(signer), w(tokens), r(SOL_MINT), w(at.coreVault), r(TOKEN_PROGRAM)];
 }
 
 /** 6. Anybody may pay into any portfolio. */

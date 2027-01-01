@@ -4,12 +4,16 @@ Copyright 2026 the percolean authors
 This product contains or is built with:
 
 percolator-lean, https://github.com/aeyakovenko/percolator-lean (Apache License 2.0)
-  The risk engine. `programs/core` compiles it at revision 180dce3ece8ade85313d5607bf4f3f2172688afe with three rows
-  of its dispatch table changed. `PercoleanCore.lean` names the changes, and contains two handlers derived from it.
+  The risk engine. `programs/core` compiles it at revision 180dce3ece8ade85313d5607bf4f3f2172688afe with four rows
+  of its dispatch table changed. `PercoleanCore.lean` names the changes, and contains three handlers derived from it.
 
 percolator-cli, https://github.com/aeyakovenko/percolator-cli (Apache License 2.0)
   `sdk/src/wire.ts`, `core.ts` and `transaction.ts` take their shape from its client, at revision
   fb85eb9990487c124e29ed929b7ef1b0d82e956d.
+
+wallet-adapter, https://github.com/anza-xyz/wallet-adapter (Apache License 2.0)
+  The rules for the choice of a wallet in `app/src/app/globals.css` follow `styles.css` of
+  `@solana/wallet-adapter-react-ui` 0.9.40, with our own colours and sizes.
 
 lean-svm, https://github.com/aeyakovenko/lean-svm (Apache License 2.0)
   The compiler from Lean 4 to sBPF, at revision 8393f43f591e5caf7a0b4e68725d0d231bc7bc44.

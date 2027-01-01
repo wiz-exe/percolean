@@ -4,13 +4,15 @@
     .venv/Scripts/python.exe tests/test_model.py 100 14 300   only histories: the first seed, how many, the steps in each
 
 A history that fails prints its seed and its step, and the same numbers repeat it. The table at the end says for every condition of
-SPEC 6.5 to 6.11 and 7 how often it was true and how often not. The run without numbers fails if one of them never was both.
+SPEC 6.5 to 6.15 and 7 how often it was true and how often not. The run without numbers fails if one of them never was both.
 """
 import sys
 import traceback
 from collections import Counter
 from dataclasses import astuple, fields, replace
 from functools import cache
+from math import isqrt
+from itertools import product
 from pathlib import Path
 from random import Random
 from time import time
@@ -27,9 +29,12 @@ from solders.transaction import Transaction  # noqa: E402
 from lib.core import (EVERYTHING, INSTRUCTIONS_SYSVAR, MAX_PRICE, MAX_STALENESS, NOBODY, TOKEN_PROGRAM, Ask, Dex,  # noqa: E402
                       Market, Order, Portfolio, Position, Side, Status, contracts, encode_request, markets_of, value)
 from lib.core import Err as CoreErr  # noqa: E402
-from lib.model import OVERFLOW, SU, Bank, Outcome, cl, fl, must, price_of, tier_fits  # noqa: E402
-from lib.pad import SUPPLY, Coin, Config, ConfigTerms, Err, Tier  # noqa: E402
-from lib.world import USD, User, World  # noqa: E402
+from lib.model import OVERFLOW, POOR, SU, Bank, Outcome, cl, exit_price, fl, must, price_of, tier_fits  # noqa: E402
+from lib.pad import (FIRST_MONEY, PART, PATIENCE, PAUSE, RAYDIUM_FEES, SUPPLY, Coin, Config, ConfigTerms, Err,  # noqa: E402
+                     PoolPlaces, Tier, read_u64)
+from lib.raydium import AMM_CONFIG, AmmConfig  # noqa: E402
+from lib.tokens import SOL_MINT, create_ata, pay, rent, sync  # noqa: E402
+from lib.world import COIN, MILLI, SOL, User, World  # noqa: E402
 
 Step = tuple[Instruction, Callable[[], None]]  # an instruction, and the same thing in the model
 MAX = 2**64 - 1
@@ -59,27 +64,40 @@ def differences(real, model) -> str:
 
 
 class Twin:
-    """A bank with the real programs, and the model of it. A method that returns a Step says the same thing to both."""
+    """A bank with the real programs, and the model of it. A method that returns a Step says the same thing to both.
+
+    Everybody has plain SOL for the pad, and an account with wrapped SOL for Core."""
 
     def __init__(self, terms: ConfigTerms = ConfigTerms()):
         self.w = w = World(terms, check=False)
-        self.b = Bank(terms, w.treasury, w.pad.core_vault,
-                      cache(lambda tag, *keys: Pubkey.find_program_address([tag.encode(), *map(bytes, keys)], w.pad_id)))
+        self.b = Bank(terms, w.treasury, w.pad.core_vault, cache(self._seat), AmmConfig.decode(w.data(AMM_CONFIG)).new_pool)
         self.b.slot, self.b.seen = w.slot, SEEN
         self.users: list[User] = []
-        self.money = {w.treasury, w.pad.core_vault}  # the accounts with USDC
-        self.b.tokens.update(dict.fromkeys(self.money, 0))
-        self.total = 0  # all USDC in the bank
+        self.wrapped = {w.pad.core_vault, RAYDIUM_FEES}  # the token accounts with SOL
+        self.b.tokens.update({key: w.tokens(key) for key in self.wrapped})
+        self.b.sol.update({key: w.lamports(key) for key in (w.treasury, w.admin.pubkey())})
+        self.total = self._all()  # all lamports in the bank that the model knows
         self.given: Counter = Counter()  # by mint: coins that somebody gave to the coin vault
         self.before: dict[Pubkey, Coin] = {}
         self.known: set[Pubkey] = set()  # every market and portfolio that there was
         self.sent = 0
 
+    def _seat(self, tag: str, *keys: Pubkey) -> tuple[Pubkey, int]:
+        if tag == "raydium_fees":
+            return RAYDIUM_FEES, 0
+        if tag in PoolPlaces.__dataclass_fields__:
+            return getattr(self.w.pad.pool_of(*keys), tag), 0
+        return Pubkey.find_program_address([tag.encode(), *map(bytes, keys)], self.w.pad_id)
+
+    def _all(self) -> int:
+        b = self.b
+        return sum(b.sol.values()) + sum(b.tokens[key] for key in self.wrapped) + sum(b.loose.values()) + b.rents
+
     # one transaction on both sides
 
     def do(self, signer: Keypair, *steps: Step) -> Outcome:
         instructions = [ix for ix, _ in steps]
-        transaction = self.w.transaction(instructions, [signer])
+        transaction = self.w.transaction(instructions, [self.w.payer, signer])
         reply = self.w.try_send(instructions, [signer])
         out = self.b.run(*(act for _, act in steps))
         self.sent += 1
@@ -116,7 +134,7 @@ class Twin:
             data = w.data(w.places(mint).coin)
             coin = Coin.decode(data)
             assert coin == model, f"coin account: {differences(coin, model)}"
-            assert not any(data[32:144]) and not any(data[680:]), "bytes of the coin account that are never used"
+            assert not any(data[32:144]), "bytes of the coin account that are never used"
         for kind, records in (Market, b.markets), (Portfolio, b.folios):
             for key, model in records.items():
                 record = kind.decode(w.data(key))
@@ -126,9 +144,14 @@ class Twin:
             assert w.data(key) is None, "an account that should be closed"
         tokens = {key: w.tokens(key) for key in b.tokens}
         assert tokens == dict(b.tokens), f"tokens: {[(str(k), n, b.tokens[k]) for k, n in tokens.items() if n != b.tokens[k]]}"
+        sol = {key: w.lamports(key) for key in b.sol}
+        assert sol == dict(b.sol), f"wallets: {[(str(k), n, b.sol[k]) for k, n in sol.items() if n != b.sol[k]]}"
 
         # the money and the invariants. I5 is checked after `tend`, and I7 in the model, after every payment
-        assert sum(tokens[key] for key in self.money) == self.total, "USDC appeared or disappeared"
+        assert self._all() == self.total, "SOL appeared or disappeared"
+        for key in self.wrapped:
+            if data := w.data(key):
+                assert w.lamports(key) == read_u64(data, 113) + tokens[key] + b.loose[key], "wrapped SOL is lamports"
         in_core = sum(x.money for x in (*b.markets.values(), *b.folios.values()))
         assert tokens[w.pad.core_vault] == in_core, "the money in Core's vault"
         for mint, coin in b.coins.items():
@@ -164,11 +187,10 @@ class Twin:
         self._write(key, written(new, self.w.data(key)))
 
     def put_tokens(self, key: Pubkey, amount: int) -> None:
-        if key in self.money:
+        if key in self.wrapped:
             self.total += amount - self.b.tokens[key]
-        data = self.w.data(key)
         self.b.tokens[key] = amount
-        self._write(key, data[:64] + amount.to_bytes(8, "little") + data[72:])
+        self.w.put_tokens(key, amount)
 
     # who and what there is
 
@@ -177,18 +199,21 @@ class Twin:
         self.b.slot += slots
 
     def wait_and_tend(self, mint: Pubkey, times: int) -> None:
-        """Every time two slots, so the price may move by the whole step."""
+        """Every time four slots, so the price may move by the whole step."""
         for _ in range(times):
-            self.next(2)
+            self.next(4)
             assert self.do(self.w.admin, self.tend(mint)).error is None
 
     def user(self, amount: int) -> User:
-        user = self.w.user(0)
-        self.w.token_account(self.w.usdc_mint, user.id, amount, user.usdc)
+        """He has this amount wrapped, and as much in his wallet and a tenth of a SOL for the rent of accounts."""
+        user = self.w.user()
+        self.b.sol[user.id] = amount + 100 * MILLI
+        self.w.give(user.id, self.b.sol[user.id])
+        self.w.token_account(SOL_MINT, user.id, amount, user.wrapped)
         self.users.append(user)
-        self.b.tokens[user.usdc] = amount
-        self.money.add(user.usdc)
-        self.total += amount
+        self.b.tokens[user.wrapped] = amount
+        self.wrapped.add(user.wrapped)
+        self.total = self._all()
         return user
 
     def coins_of(self, user: User, mint: Pubkey) -> Pubkey:
@@ -203,30 +228,28 @@ class Twin:
 
     def launch(self, creator: User, tier: int = 1, opens: bool = True) -> Pubkey:
         w, b = self.w, self.b
-        salt = (len(w.mints) + 1).to_bytes(32, "little")
+        salt = w.salt(creator.id)
         mint = w.pad.mint_of(creator.id, salt)
-        steps = [(w.pad.new_mint(creator.id, salt), lambda: None),
+        steps = [(w.pad.new_mint(creator.id, salt), lambda: b.new_mint(creator.id, mint)),
                  (w.pad.launch(creator.id, mint, tier), lambda: b.launch(creator.id, mint, tier))]
+        self.wrapped.add(w.places(mint).sol_vault)
         if self.do(creator.key, *steps, *([self.open(mint, creator)] if opens else [])).error is None:
             w.mints.append(mint)
-            self.money.add(w.places(mint).usdc_vault)
         return mint
 
     def open(self, mint: Pubkey, payer: User) -> Step:
-        return self.w.pad.open(payer.id, mint), lambda: self.b.open(mint)
+        return self.w.pad.open(payer.id, mint), lambda: self.b.open(mint, payer.id)
 
     def open_portfolio(self, user: User) -> Step:
         return self.w.pad.open_portfolio(user.id), lambda: self.b.open_portfolio(user.id)
 
     def buy(self, user: User, mint: Pubkey, amount: int, least: int = 0) -> Step:
         coins = self.coins_of(user, mint)
-        return (self.w.pad.buy(user.id, mint, user.usdc, coins, amount, least),
-                lambda: self.b.buy(mint, user.usdc, coins, amount, least))
+        return self.w.pad.buy(user.id, mint, coins, amount, least), lambda: self.b.buy(mint, user.id, coins, amount, least)
 
     def sell(self, user: User, mint: Pubkey, amount: int, least: int = 0) -> Step:
         coins = self.coins_of(user, mint)
-        return (self.w.pad.sell(user.id, mint, user.usdc, coins, amount, least),
-                lambda: self.b.sell(mint, user.usdc, coins, amount, least))
+        return self.w.pad.sell(user.id, mint, coins, amount, least), lambda: self.b.sell(mint, user.id, coins, amount, least)
 
     def tend(self, mint: Pubkey, back: int = 0) -> Step:
         def act() -> None:
@@ -241,7 +264,7 @@ class Twin:
         return self.w.pad.tend(mint, back), act
 
     def claim_creator(self, who: User, mint: Pubkey) -> Step:
-        return self.w.pad.claim_creator(who.id, mint, who.usdc), lambda: self.b.claim_creator(who.id, mint, who.usdc)
+        return self.w.pad.claim_creator(who.id, mint), lambda: self.b.claim_creator(who.id, mint)
 
     def claim_protocol(self, mint: Pubkey) -> Step:
         return self.w.pad.claim_protocol(mint, self.w.treasury), lambda: self.b.claim_protocol(mint)
@@ -253,7 +276,26 @@ class Twin:
         return self.w.pad.accept(who.id, self.w.places(mint).coin), lambda: self.b.accept(who.id, mint)
 
     def set_config(self, terms: ConfigTerms) -> Step:
-        return self.w.pad.set_config(self.w.admin.pubkey(), self.w.treasury, terms), lambda: self.b.set_config(terms)
+        return self.w.pad.set_config(self.w.admin.pubkey(), self.w.treasury, AMM_CONFIG, terms), lambda: self.b.set_config(terms)
+
+    def mover_account(self, payer: User, mint: Pubkey) -> Step:
+        """The mover's account for SOL."""
+        account = self.w.pad.pool_of(mint).mover_sol
+        self.wrapped.add(account)
+        return create_ata(payer.id, self.w.places(mint).mover, SOL_MINT), lambda: self.b.make_tokens(payer.id, account)
+
+    def migrate(self, payer: User, mint: Pubkey) -> list[Step]:
+        p, mover = self.w.pad.pool_of(mint), self.w.places(mint).mover
+        self.wrapped.add(p.pool_sol)
+        return [self.mover_account(payer, mint),
+                (create_ata(payer.id, mover, mint), lambda: self.b.make_tokens(payer.id, p.mover_coins)),
+                (self.w.pad.migrate(payer.id, mint, AMM_CONFIG), lambda: self.b.migrate(payer.id, mint))]
+
+    def collect(self, mint: Pubkey) -> Step:
+        return self.w.pad.collect(mint), lambda: self.b.collect(mint)
+
+    def keep(self, mint: Pubkey) -> Step:
+        return self.w.pad.keep(mint), lambda: self.b.keep(mint)
 
     def quote(self, mint: Pubkey, data: bytes) -> Step:
         """The matcher's call, from somebody who is not Core."""
@@ -269,18 +311,25 @@ class Twin:
         data = bytes([3]) + amount.to_bytes(8, "little")
         return Instruction(TOKEN_PROGRAM, data, metas), lambda: self.b._pay(source, to, amount)
 
+    def send(self, user: User, to: Pubkey, lamports: int) -> Step:
+        """Lamports for an account with wrapped SOL. They do not count before the next SyncNative."""
+        return pay(user.id, to, lamports), lambda: self.b.send(user.id, to, lamports)
+
+    def sync(self, account: Pubkey) -> Step:
+        return sync(account), lambda: self.b.sync(account)
+
     def deposit(self, user: User, folio: Pubkey, amount: int) -> Step:
-        return self.w.core.deposit(folio, user.id, user.usdc, amount), lambda: self.b.deposit(folio, user.usdc, amount)
+        return self.w.core.deposit(folio, user.id, user.wrapped, amount), lambda: self.b.deposit(folio, user.wrapped, amount)
 
     def deposit_buffer(self, user: User, mint: Pubkey, amount: int, cross_margin: bool = False) -> Step:
         market, name = self.w.places(mint).market, "deposit_cross_margin_buffer" if cross_margin else "deposit_bankruptcy_buffer"
         real, model = getattr(self.w.core, name), getattr(self.b, name)
-        return real(market, user.id, user.usdc, amount), lambda: model(market, user.usdc, amount)
+        return real(market, user.id, user.wrapped, amount), lambda: model(market, user.wrapped, amount)
 
     def withdraw(self, user: User, amount: int) -> Step:
         folio = self.folio(user)
-        return (self.w.core.withdraw(folio, user.id, user.usdc, amount, markets_of(self.b.folios[folio])),
-                lambda: self.b.withdraw(folio, user.usdc, amount))
+        return (self.w.core.withdraw(folio, user.id, user.wrapped, amount, markets_of(self.b.folios[folio])),
+                lambda: self.b.withdraw(folio, user.wrapped, amount))
 
     def refresh(self, folio: Pubkey) -> Step:
         return self.w.core.refresh(folio, markets_of(self.b.folios[folio])), lambda: self.b.refresh(folio)
@@ -326,24 +375,23 @@ class Twin:
         return self.w.core.close_market(p.market, p.coin), lambda: self.b.close_market(p.market)
 
     def close_emptied(self, folio: Pubkey, to: Pubkey) -> Step:
-        return self.w.core.close_emptied(folio, to), lambda: self.b.close_emptied(folio)
+        return self.w.core.close_emptied(folio, to), lambda: self.b.close_emptied(folio, to)
 
 
 # random histories
 
 
 def random_tier(r: Random) -> Tier:
-    while True:
-        step = r.choice((1, 1_000, r.randint(1, 1_000), *(r.randint(50, 500) for _ in range(5))))
-        five = 5 * step + cl(12 * step, step, 10**4)
-        liq = r.choice((0, r.randint(0, 500), r.randint(0, 3_000)))
-        mm = five + liq + cl(liq, five, 10**4) + r.choice((0, r.randint(0, 1_000)))
-        im = mm + step + r.choice((0, r.randint(0, 2_000), r.randint(0, 5_000)))
-        if r.random() < 0.5:  # the least margin that carries a step of the price
-            im = next((n for n in range(max(mm + step, 7 * step - 100), 10**4) if tier_fits(n, mm, liq, step, 1, 1)), im)
-        tier = im, mm, liq, step, r.choice((1, 500, r.randint(1, 500))), r.choice((1, 500, r.randint(1, 500)))
-        if tier_fits(*tier):
-            return Tier(*tier)
+    """Any tier that SPEC 6.2 accepts, often at its borders."""
+    im = r.choice((2_000, 10_000, r.randint(2_000, 5_000), r.randint(2_000, 10_000)))
+    mm = r.choice((cl(im, 1, 2), im * 3 // 5, r.randint(cl(im, 1, 2), im * 3 // 5)))
+    step = r.choice((1, mm // 12, r.randint(mm // 24, mm // 12), r.randint(1, mm // 12)))
+    five = 5 * step + cl(12 * step, step, 10**4)
+    most = (mm - five) * 10**4 // (10**4 + five)
+    liq = r.choice((0, most, min(most, 400), r.randint(0, most)))
+    tier = im, mm, liq, step, r.choice((1, 300, r.randint(1, 300))), r.choice((1, 300, r.randint(1, 300)))
+    assert tier_fits(*tier), tier
+    return Tier(*tier)
 
 
 def random_terms(r: Random) -> ConfigTerms:
@@ -351,19 +399,22 @@ def random_terms(r: Random) -> ConfigTerms:
     steep: their price rises to many times its start, up to 10^10, before the sale ends."""
     kind = r.random()
     while True:
-        x0 = r.choice((10**6, 10**15, int(10 ** r.uniform(6, 15)), int(10 ** r.uniform(8, 11)), int(10 ** r.uniform(8, 11))))
+        x0 = r.choice((10**6, 10**15, int(10 ** r.uniform(6, 15)), int(10 ** r.uniform(9, 12)), int(10 ** r.uniform(9, 12))))
         sale = r.randint(10**14, 9 * 10**14)
         left = int(sale * 10 ** (r.uniform(-5, -1.5) if kind < 0.2 else r.choice((2, r.uniform(-1.5, 0.7), r.uniform(-1, 0)))))
         x0, y0 = (10**10, 10**16) if kind > 0.9 else (min(x0, 10**18 * left // sale), min(10**16, sale + left))
         raised = fl(x0, sale, y0 - sale)
-        rest = SUPPLY - sale - fl(raised, y0 - sale, x0 + raised)  # what the pool does not need
-        if rest > 0 and price_of(x0, y0) >= 10**4:
+        need = fl(raised, y0 - sale, x0 + raised)  # the coins of the two pools
+        most = min(10 * need // 9, SUPPLY - sale - 1)
+        if 2 * 10**6 <= need <= most and price_of(x0, y0) >= 10**4:
             break
-    stock = r.choice((1, min(rest, 10**12), rest, min(rest, 5 * 10**13), r.randint(1, rest)))
+    both = r.choice((need, most, r.randint(need, most)))
+    lp = r.choice((10**6, both - 10**6, max(10**6, both // 4), r.randint(10**6, both - 10**6)))
     fee_vault, spread_creator = r.choice((0, 10**4, r.randint(0, 10**4))), r.choice((0, 10**4, r.randint(0, 10**4)))
+    fee = r.choice((50, 500, r.randint(50, 500)))
     return ConfigTerms(
-        x0=x0, y0=y0, sale=sale, lp=SUPPLY - sale - stock, stock=stock, fee_bps=r.choice((10, 500, r.randint(10, 500))),
-        fee_vault_bps=fee_vault, fee_creator_bps=r.randint(0, 10**4 - fee_vault),
+        x0=x0, y0=y0, sale=sale, lp=lp, out=both - lp, stock=SUPPLY - sale - both, fee_bps=fee,
+        fee_vault_bps=fee_vault, fee_creator_bps=r.randint(0, min(10**4 - fee_vault, 10**4 - cl(500_000, 1, fee))),
         min_fee=r.choice((1, 100_000, r.randint(1, 100_000))),
         spread_bps=r.choice((0, 200, r.randint(0, 200))), spread_creator_bps=spread_creator,
         spread_protocol_bps=r.randint(0, 10**4 - spread_creator), tiers=(random_tier(r), random_tier(r), random_tier(r)))
@@ -373,7 +424,7 @@ class History:
     """What some people do with some coins. Every choice comes from the seed."""
 
     ACTIONS = dict(buy=10, sell=8, wait=12, trade=16, close=8, storm=1, squeeze=1, deposit=5, withdraw=4, refresh=3, rescue=4,
-                   claims=3, gift=1, roles=1, launch=1, odd=2, forget=0.2)
+                   claims=3, gift=1, roles=1, launch=1, odd=2, forget=0.2, move=3, late=1)
     THEMES = (dict(), dict(squeeze=6, rescue=8), dict(squeeze=6, trade=30), dict(forget=3, squeeze=3, wait=4),
               dict(claims=10, sell=16, wait=16))
 
@@ -385,7 +436,7 @@ class History:
         raised = terms.x0 * terms.sale // (terms.y0 - terms.sale)
         wealth = min(10**18, raised * r.choice((1, 6, 20, 60, 400)) // 20)
         for _ in range(r.randint(3, 6)):
-            self.t.user(1 + int(wealth * r.random()) + r.choice((0, 10**7, 10**9)))
+            self.t.user(1 + int(wealth * r.random()) + r.choice((0, 10**8, 10**10)))
         if r.random() < 0.5:
             self.t.user(100 * terms.x0)
         actions = self.ACTIONS | self.THEMES[seed % len(self.THEMES)]
@@ -444,7 +495,7 @@ class History:
     def buy(self) -> None:
         r, t, b, c = self.r, self.t, self.b, self.coin
         user = self.anybody()
-        amounts = [self.some(b.tokens[user.usdc]), self.some(b.tokens[user.usdc] // 10), self.some(c.x // 50)]
+        amounts = [self.some(b.sol[user.id]), self.some(b.sol[user.id] // 10), self.some(c.x // 50)]
         if c.status == 1:
             amounts.append(cl(c.x, c.y - c.y_end, c.y_end) + r.choice((-1, 0, 1)))
         amount, least = r.choice(amounts) if r.random() < 0.97 else r.choice((0, MAX)), 0
@@ -466,7 +517,7 @@ class History:
         t.do(user.key, *front, t.sell(user, self.mint, amount, least), *self.maybe_tend(0.6))
 
     def wait(self) -> None:
-        self.t.next(self.r.choice((0, 1, 1, 1, 2, self.r.randint(3, 10))))
+        self.t.next(self.r.choice((0, 1, 1, 2, 4, self.r.randint(3, 10))))
         back = self.r.choice((0, 0, 1))
         self.t.do(self.t.w.admin, *[self.t.tend(self.mint, back)] * self.r.choice((1, 1, 1, 2)))
 
@@ -475,18 +526,18 @@ class History:
         r, t, b, c = self.r, self.t, self.b, self.coin
         much = r.uniform(0.05, 1.5)  # of the reserve. The price goes up or down by about (1 + much)^2
         if r.random() < 0.5 if up is None else up:
-            user = max(t.users, key=lambda u: b.tokens[u.usdc])
+            user = max(t.users, key=lambda u: b.sol[u.id])
             amounts = [int(c.x * much)]
             if c.status == 1:
                 amounts.append(cl(c.x, c.y - c.y_end, c.y_end) - r.choice((1, c.x // 10**4)))  # nearly the whole sale
-            step = t.buy(user, self.mint, max(1, min(r.choice(amounts), b.tokens[user.usdc] * 9 // 10)))
+            step = t.buy(user, self.mint, max(1, min(r.choice(amounts), b.sol[user.id] * 9 // 10)))
         else:
             user = max(t.users, key=lambda u: b.tokens[u.coins.get(self.mint)])
             step = t.sell(user, self.mint, max(1, min(int(c.y * much), b.tokens[t.coins_of(user, self.mint)])))
         t.do(user.key, step)
         back, watched = r.choice((0, 0, 1)), r.random() < 0.4
         for _ in range(r.randint(5, 80)):
-            t.next(r.choice((1, 2, 2, 2)))
+            t.next(r.choice((1, 4, 4, 4)))
             mark = b.markets[c.market].markPrice if c.market in b.markets else 0
             t.do(t.w.admin, t.tend(self.mint, back))
             if watched and r.random() < 0.3:
@@ -502,10 +553,12 @@ class History:
         up = r.random() < 0.6
         buys = up if r.random() < 0.4 else not up
         for user in r.sample(t.users, r.randint(1, 3)):
-            if not b.tokens[user.usdc]:
+            if not b.tokens[user.wrapped]:
                 continue
-            money = min(b.tokens[user.usdc], r.choice((10**6, c.x // 200, c.x // 1_000)))
+            money = min(b.tokens[user.wrapped], r.choice((10**7, c.x // 200, c.x // 1_000)))
             t.do(user.key, *([] if t.folio(user) in b.folios else [t.open_portfolio(user)]), t.deposit(user, t.folio(user), money))
+            if t.folio(user) not in b.folios:  # he has no SOL for its rent
+                continue
             t.next()
             mark = max(1, b.markets[c.market].markPrice)
             carries = b.folios[t.folio(user)].money * 10**10 // c.im // mark * r.choice((95, 95, 60, 20)) // 100
@@ -526,7 +579,7 @@ class History:
     def deposit(self) -> None:
         r, t, b = self.r, self.t, self.b
         user = self.anybody()
-        amount = self.some(min(b.tokens[user.usdc], r.choice((self.coin.x // 10, self.coin.x // 200, 10**8))))
+        amount = self.some(min(b.tokens[user.wrapped], r.choice((self.coin.x // 10, self.coin.x // 200, 10**9))))
         t.do(user.key, *([] if t.folio(user) in b.folios else [t.open_portfolio(user)]), t.deposit(user, t.folio(user), amount))
 
     def withdraw(self) -> None:
@@ -611,9 +664,13 @@ class History:
     def gift(self) -> None:
         """Money and coins from people who owe nothing."""
         r, t, b, p = self.r, self.t, self.b, self.t.w.places(self.mint)
-        user = self.anybody()
-        amount, coins = self.some(b.tokens[user.usdc] // 10), t.coins_of(user, self.mint)
-        steps = [t.give(user, user.usdc, p.usdc_vault, amount)]
+        user, mover = self.anybody(), t.w.pad.pool_of(self.mint).mover_sol
+        amount, coins = self.some(b.tokens[user.wrapped] // 10), t.coins_of(user, self.mint)
+        if r.random() < 0.3:
+            collects = [t.collect(self.mint)] * r.choice((0, 1, 2))
+            t.do(user.key, t.mover_account(user, self.mint), t.give(user, user.wrapped, mover, amount), *collects)
+            return
+        steps = [t.give(user, user.wrapped, p.sol_vault, amount), t.send(user, p.sol_vault, amount), t.sync(p.sol_vault)]
         if p.maker in b.folios:
             steps.append(t.deposit(user, p.maker, amount))
         if self.market:
@@ -623,6 +680,25 @@ class History:
         else:
             t.given[self.mint] += b.tokens[coins] // 10
             t.do(user.key, t.give(user, coins, p.coin_vault, b.tokens[coins] // 10))
+
+    def move(self) -> None:
+        """Somebody brings the coin to Raydium, or collects what came from there."""
+        r, t, user = self.r, self.t, self.anybody()
+        front = [t.tend(self.mint, 1)] if self.coin.maker != NOBODY and r.random() < 0.5 else []
+        if not t.w.has_raydium or r.random() < 0.2:
+            t.do(user.key, t.collect(self.mint))
+        elif self.coin.aside or r.random() < 0.1:
+            t.do(user.key, *front, *t.migrate(user, self.mint))
+
+    def late(self) -> None:
+        """Raydium has taken no pool for a week. What waits goes into the coin's own pool in parts."""
+        r, t = self.r, self.t
+        if self.coin.aside and r.random() < 0.5:
+            t.next(max(0, self.coin.ended + PATIENCE + r.randint(-2, 1) - t.w.slot))
+        for _ in range(r.choice((1, 2, 5))):
+            if self.coin.aside or r.random() < 0.1:
+                t.do(t.w.admin, t.keep(self.mint))
+                t.next(PAUSE + r.randint(-1, 1))
 
     def roles(self) -> None:
         t = self.t
@@ -680,9 +756,9 @@ class History:
 def with_long(terms: ConfigTerms = ConfigTerms(), quantity: int = 40_000_000, **options) -> tuple[Twin, User, Pubkey]:
     """A coin, and a user who is long with the vault on the other side. Everything is up to date."""
     t = Twin(terms, **options)
-    ann = t.user(10**12)
+    ann = t.user(10**13)
     mint = t.launch(ann)
-    t.do(ann.key, t.buy(ann, mint, 500 * USD), t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**9))
+    t.do(ann.key, t.buy(ann, mint, 5 * SOL), t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**10))
     t.next()
     assert t.do(ann.key, t.tend(mint), t.trade(ann, mint, True, quantity)).error is None
     t.wait_and_tend(mint, 20)
@@ -702,8 +778,8 @@ def test_config_terms() -> None:
             if r.random() < 0.6:
                 name = r.choice(names)
                 terms = replace(terms, **{name: getattr(terms, name) + step})
-                if name in ("sale", "lp") and r.random() < 0.8:
-                    terms = replace(terms, stock=SUPPLY - terms.sale - terms.lp)
+                if name in ("sale", "lp", "out") and r.random() < 0.8:
+                    terms = replace(terms, stock=SUPPLY - terms.sale - terms.lp - terms.out)
             else:
                 n, name, tiers = r.randrange(3), r.choice([f.name for f in fields(Tier)]), list(terms.tiers)
                 tiers[n] = replace(tiers[n], **{name: getattr(tiers[n], name) + step})
@@ -715,55 +791,63 @@ def test_config_terms() -> None:
 
 
 def test_rise_that_waits() -> None:
-    """Ann's long is as old as the coin. The mark waits when the long is worth 12% of x, and goes on when she closes a part of it."""
+    """Ann's long is as old as the coin. The mark waits where the long would be more than 12% of the coins that the curve has at that price,
+    and goes on when she closes a part of it."""
     t = Twin()
-    ann, whale = t.user(10**12), t.user(10**12)
+    ann, whale = t.user(10**13), t.user(10**13)
     mint, marks = t.launch(whale), []
-    t.do(whale.key, t.buy(whale, mint, 100 * USD))
-    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**9))
+    t.do(whale.key, t.buy(whale, mint, SOL))
+    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**10))
     t.wait_and_tend(mint, 3)
     assert t.do(ann.key, t.tend(mint), t.trade(ann, mint, True, 10**12)).error is None
-    for amount in 9_000 * USD, 6_000 * USD:
+    for amount in 90 * SOL, 140 * SOL:
         assert t.do(whale.key, t.buy(whale, mint, amount)).error is None
     for _ in range(3):
-        t.wait_and_tend(mint, 120)
+        t.wait_and_tend(mint, 400)
         coin = t.b.coins[mint]
-        assert coin.x * 1_150 < value(coin.longs, coin.mark) * 10**4 <= coin.x * 1_200
+        assert 0.115 < coin.longs * SU / isqrt(coin.x * coin.y * 10**10 // coin.mark) <= 0.12
         marks.append(coin.mark)
         steps = t.tend(mint), t.refresh(t.folio(ann)), t.trade(ann, mint, False, coin.longs // 10, reduce=True)
         assert t.do(ann.key, *steps).error is None
-    assert marks == sorted(set(marks)) and marks[-1] < price_of(coin.x, coin.y)
+    assert marks == sorted(set(marks)) and marks[-1] < exit_price(coin, coin.x, coin.y)
     assert t.do(ann.key, t.trade(ann, mint, False, t.b.coins[mint].longs, reduce=True)).error is None
     mark_follows(t, mint)
 
 
 def test_rise_with_an_old_short() -> None:
-    """Ben's short is as old as the coin, and after the rise it is worth more than 12% of x. That holds nothing back. What he owes does, until
-    somebody collects it: then the mark goes on, and as soon as it is there he can close."""
+    """Ben's short is as old as the coin, and after the rise it is more than 12% of the curve's coins. That holds nothing back. What he owes
+    does, until somebody collects it: then the mark goes on, and as soon as it is there he can close. A part of it costs him less than the
+    mark, as far as Core's band goes, and all of it costs the mark."""
     t = Twin()
-    ben, whale = t.user(10**12), t.user(10**12)
+    ben, whale = t.user(10**13), t.user(10**13)
     mint = t.launch(whale)
-    t.do(whale.key, t.buy(whale, mint, 100 * USD))
-    t.do(ben.key, t.open_portfolio(ben), t.deposit(ben, t.folio(ben), 10**10))
+    t.do(whale.key, t.buy(whale, mint, SOL))
+    t.do(ben.key, t.open_portfolio(ben), t.deposit(ben, t.folio(ben), 10**12))
     t.wait_and_tend(mint, 3)
     assert t.do(ben.key, t.tend(mint), t.trade(ben, mint, False, 10**12)).error is None
-    for amount in 9_000 * USD, 6_000 * USD:
+    for amount in 90 * SOL, 140 * SOL:
         assert t.do(whale.key, t.buy(whale, mint, amount)).error is None
-    t.wait_and_tend(mint, 20)
+    t.wait_and_tend(mint, 400)
     waits = t.b.coins[mint].mark
     t.wait_and_tend(mint, 5)
     assert t.b.coins[mint].mark == waits
-    for _ in range(200):
-        t.next(2)
+    for _ in range(600):
+        t.next(4)
         assert t.do(ben.key, t.refresh(t.folio(ben)), t.tend(mint)).error is None
     coin = t.b.coins[mint]
-    assert waits * 10 < coin.mark == price_of(coin.x, coin.y) and value(coin.shorts, coin.mark) * 10**4 > coin.x * 1_200
-    assert t.do(ben.key, t.refresh(t.folio(ben)), t.trade(ben, mint, True, coin.shorts, reduce=True)).error is None
-    assert t.b.coins[mint].shorts == 0
+    assert waits * 10 < coin.mark == exit_price(coin, coin.x, coin.y) and coin.shorts * SU * 100 > coin.y * 12
+    folio, prices = t.folio(ben), []
+    while left := t.b.coins[mint].shorts:
+        quantity = left if prices else max(left // 10, 10**6)
+        assert t.do(ben.key, t.refresh(folio), t.trade(ben, mint, True, quantity, reduce=True)).error is None
+        prices.append(t.b.coins[mint].answer_price)
+    least = cl(coin.mark, 10**4 - coin.im + coin.mm, 10**4)
+    assert prices[0] == cl(least, 10**4 + coin.spread_bps, 10**4) and prices[1] > prices[0], (prices, coin.mark)
 
 
 def test_longs_that_core_closes() -> None:
-    """A market ends while users are long. The vault then sells the coins that it held for them."""
+    """A market ends while users are long. The vault then sells the coins that it held for them. If they are short, it buys those back that
+    it had sold for them."""
 
     def forgotten(t: Twin, mint: Pubkey) -> None:
         """Nobody comes for a week, and Core closes both sides."""
@@ -779,37 +863,57 @@ def test_longs_that_core_closes() -> None:
     assert t.do(ann.key, t.tend(mint)).error is None
     assert (t.b.coins[mint].net_long, t.b.coins[mint].stock) == (0, 0)
 
-    # Nobody ever paid into the market, so nothing is left in it and it can be closed without `tend`. The next `tend` or `open` sells the
-    # coins, whichever comes first
-    for sells in "tend", "open":
+    # Nobody ever paid into the market, so nothing is left in it and it can be closed without `tend`. The next `tend` or `open` does that,
+    # whichever comes first
+    for first, buys in product(("tend", "open"), (True, False)):
         t = Twin()
-        ann = t.user(10**12)
+        ann = t.user(10**13)
         mint = t.launch(ann)
-        t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**9), t.deposit(ann, t.w.places(mint).maker, 10**9))
+        t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**10), t.deposit(ann, t.w.places(mint).maker, 10**10))
         t.next()
-        assert t.do(ann.key, t.tend(mint), t.trade(ann, mint, True, 40_000_000)).error is None
+        assert t.do(ann.key, t.tend(mint), t.trade(ann, mint, buys, 40_000_000)).error is None
         forgotten(t, mint)
         t.next()
         for step in t.resolve(mint), t.close_market(mint):
             assert t.do(ann.key, step).error is None
-        assert t.b.coins[mint].net_long == 40_000_000
-        assert t.do(ann.key, t.tend(mint) if sells == "tend" else t.open(mint, ann)).error is None
-        assert t.b.coins[mint].net_long == 0
+        coin = t.b.coins[mint]
+        assert (coin.net_long, coin.net_short) == ((40_000_000, 0) if buys else (0, 40_000_000))
+        assert t.do(ann.key, t.tend(mint) if first == "tend" else t.open(mint, ann)).error is None
+        new = t.b.coins[mint]
+        assert new.net_long == new.net_short == 0
+        assert new.stock - coin.stock == (-40_000_000 * SU if buys else coin.back(40_000_000))
         assert t.do(ann.key, t.open(mint, ann), t.tend(mint)).error is None
 
 
+def test_shorts_at_the_end_of_the_sale() -> None:
+    """The vault buys its coins back while the curve has fewer of them left. It takes all but one unit, so that somebody can still end the
+    sale."""
+    t, ann, mint = with_long()
+    ben = t.user(10**13)
+    t.do(ben.key, t.open_portfolio(ben), t.deposit(ben, t.folio(ben), 10**10))
+    assert t.do(ben.key, t.tend(mint), t.trade(ben, mint, False, 10**8)).error is None
+    all_, *_ = t.b.coins[mint].bought(90 * SOL)
+    assert t.do(ann.key, t.buy(ann, mint, all_ - MILLI)).error is None
+    t.next(MAX_STALENESS + 1)
+    before = t.b.coins[mint]
+    assert t.do(ann.key, t.start_wind_down(mint), t.tend(mint)).error is None
+    coin = t.b.coins[mint]
+    assert 0 < coin.stock - before.stock < before.net_short * SU and coin.y == coin.y_end + 1
+    assert t.do(ann.key, t.buy(ann, mint, MILLI)).error is None and t.b.coins[mint].status == 2
+
+
 def test_vault_without_contracts() -> None:
-    """Ann goes broke, and Core cuts the other side in half. The vault had one contract there, now it has a unit and no contract. No order is
-    filled until `tend` clears it (Core op 13). Then everybody else can close: "whoever is in can always get out" (SPEC 4)."""
+    """Ann goes broke, and Core cuts the other side in half. The vault had one contract there, now it has a unit and no contract. No order
+    is filled until `tend` clears it (Core op 13). Then everybody else can close: "whoever is in can always get out" (SPEC 4)."""
     t = Twin()
-    ann, ben, cat, whale = t.user(10**9), t.user(10**9), t.user(10**9), t.user(10**11)
+    ann, ben, cat, whale = t.user(10**10), t.user(10**10), t.user(10**10), t.user(10**12)
     mint, size = t.launch(whale), 20_000_000
     p = t.w.places(mint)
-    t.do(whale.key, t.buy(whale, mint, 5_000 * USD))
+    t.do(whale.key, t.buy(whale, mint, 50 * SOL))
     t.next()
-    t.do(whale.key, t.tend(mint), t.deposit(whale, p.maker, 1_000 * USD))
+    t.do(whale.key, t.tend(mint), t.deposit(whale, p.maker, 10 * SOL))
     for user, buys, quantity in (ann, True, size), (cat, False, 2 * size - 1), (ben, True, size):
-        t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), 500 * USD))
+        t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), 5 * SOL))
         assert t.do(user.key, t.trade(user, mint, buys, quantity)).error is None
     t.do(ann.key, t.withdraw(ann, t.b.folios[t.folio(ann)].withdrawable))
     t.do(whale.key, t.sell(whale, mint, t.b.tokens[whale.coins[mint]] * 6 // 10))
@@ -829,13 +933,13 @@ def test_shorts_without_a_long() -> None:
     """The only long goes broke, and Ben's short is left with units and no contract. Nobody can go long, and the market's buffer waits,
     until somebody has cleared it with Core's op 13."""
     t = Twin()
-    ann, ben, whale = t.user(10**10), t.user(10**10), t.user(10**12)
+    ann, ben, whale = t.user(10**11), t.user(10**11), t.user(10**13)
     mint = t.launch(whale)
     p = t.w.places(mint)
-    t.do(whale.key, t.buy(whale, mint, 5_000 * USD))
+    t.do(whale.key, t.buy(whale, mint, 50 * SOL))
     t.wait_and_tend(mint, 100)
     for user, buys, quantity in (ben, False, 10**7), (ann, True, 10**10):
-        t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), 500 * USD))
+        t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), 5 * SOL))
         assert t.do(user.key, t.tend(mint), t.trade(user, mint, buys, quantity)).error is None
     t.do(ann.key, t.withdraw(ann, t.b.folios[t.folio(ann)].withdrawable))
     assert t.do(whale.key, t.tend(mint, 1), t.sell(whale, mint, t.b.tokens[whale.coins[mint]] * 9 // 10)).error is None
@@ -845,10 +949,10 @@ def test_shorts_without_a_long() -> None:
     assert t.do(ben.key, t.liquidate(t.folio(ann))).error is None
 
     left = t.b.markets[p.market].bankruptcyBuffer
-    t.wait_and_tend(mint, 1)
+    t.wait_and_tend(mint, 200)
     m = t.b.markets[p.market]
-    assert (m.status, m.oiShort, m.rawBasisShort, m.bankruptcyBuffer) == (Status.ACTIVE, 0, 10**7, left) and left > 2 * USD
-    order = t.deposit(ann, t.folio(ann), 100 * USD), t.tend(mint), t.trade(ann, mint, True, 10**7)
+    assert (m.status, m.oiShort, m.rawBasisShort, m.bankruptcyBuffer) == (Status.ACTIVE, 0, 10**7, left) and left > FIRST_MONEY
+    order = t.deposit(ann, t.folio(ann), SOL), t.tend(mint), t.trade(ann, mint, True, 10**7)
     assert t.do(ann.key, *order).error == OVERFLOW
     assert t.do(whale.key, t.refresh(t.folio(ben)), t.clear_dead_leg(mint, t.folio(ben))).error is None
     assert t.do(ann.key, *order).error is None
@@ -857,23 +961,23 @@ def test_shorts_without_a_long() -> None:
 def test_price_of_nothing() -> None:
     """A coin whose price is less than the smallest unit cannot be sold short. No story leads there, the first price is at least 10^4."""
     t = Twin()
-    ann = t.user(10**12)
+    ann = t.user(10**13)
     mint = t.launch(ann)
-    t.do(ann.key, t.buy(ann, mint, 500 * USD), t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**9))
+    t.do(ann.key, t.buy(ann, mint, 5 * SOL), t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**10))
     t.wait_and_tend(mint, 3)
     t.put_coin(mint, x=10)
     assert t.do(ann.key, t.trade(ann, mint, False, 1_000)).error == Err.LIMIT
 
 
 def with_both_sides() -> tuple[Twin, User, User, Pubkey]:
-    """A coin with the default terms and 60 dollars of spot money. Ben is short 32 cents, then Ann takes the largest long. Ben must
+    """A coin with the default terms and 0.6 SOL of spot money. Ben is short 0.003 SOL, then Ann takes the largest long. Ben must
     still be able to close: "whoever is in can always get out" (SPEC 4)."""
     t = Twin()
-    ann, ben, whale = (t.user(10**10) for _ in range(3))
+    ann, ben, whale = (t.user(10**11) for _ in range(3))
     mint = t.launch(whale)
-    t.do(whale.key, t.buy(whale, mint, 60 * USD))
+    t.do(whale.key, t.buy(whale, mint, 600 * MILLI))
     for user, buys, quantity in (ben, False, 10**7), (ann, True, 10**10):
-        t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), 100 * USD))
+        t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), SOL))
         t.wait_and_tend(mint, 3)
         assert t.do(user.key, t.tend(mint), t.trade(user, mint, buys, quantity)).error is None
     t.wait_and_tend(mint, 10)
@@ -895,7 +999,7 @@ def test_small_side_after_a_large_trade() -> None:
 
 
 def test_small_side_after_tend() -> None:
-    """Ann closes a tenth, and three quarters of the claim are not in the USDC vault. Step 8 of `tend` still leaves the initial margin of
+    """Ann closes a tenth, and three quarters of the claim are not in the SOL vault. Step 8 of `tend` still leaves the initial margin of
     the larger side in Core, not only that of the net position."""
     t, ann, ben, mint = with_both_sides()
     held = contracts(t.b.folios[t.folio(ann)].positions[0], t.b.markets[t.w.places(mint).market])
@@ -903,24 +1007,49 @@ def test_small_side_after_tend() -> None:
     small_side_closes(t, ben, mint)
 
 
+def test_price_that_the_vault_cannot_pay() -> None:
+    """Ann holds the largest position. A trade on the other side gets the curve's price, which is better than the mark, as long as the vault
+    has the difference above its margin. If it has less, the trade is filled at the mark, and the margin stays."""
+    for buys in True, False:
+        t = Twin()
+        ann, ben, whale = (t.user(10**11) for _ in range(3))
+        mint = t.launch(whale)
+        p = t.w.places(mint)
+        t.do(whale.key, t.buy(whale, mint, 600 * MILLI))
+        for user in ann, ben:
+            t.do(user.key, t.open_portfolio(user), t.deposit(user, t.folio(user), SOL))
+        t.wait_and_tend(mint, 3)
+        assert t.do(ann.key, t.tend(mint), t.trade(ann, mint, not buys, 10**10)).error is None
+        for poor in False, True:
+            t.wait_and_tend(mint, 10)
+            coin, maker = t.b.coins[mint], t.b.folios[p.maker]
+            assert coin.mark == exit_price(coin, coin.x, coin.y)
+            if poor:  # the vault has the initial margin of Ann's side and nothing more
+                t.put_vault(mint, maker.capital - maker.money + must(coin, coin.mark), maker.positions[0])
+            assert t.do(ben.key, t.trade(ben, mint, buys, 10**6)).error is None
+            price, coin = t.b.coins[mint].answer_price, t.b.coins[mint]
+            at_mark = cl(coin.mark, 10**4 + coin.spread_bps, 10**4) if buys else fl(coin.mark, 10**4 - coin.spread_bps, 10**4)
+            assert price == at_mark if poor else (price < at_mark if buys else price > at_mark), (buys, poor, price, at_mark)
+            assert t.b.folios[p.maker].money >= must(coin, coin.mark)
+
+
 def mark_follows(t: Twin, mint: Pubkey) -> None:
-    t.wait_and_tend(mint, 200)
+    t.wait_and_tend(mint, 400)
     coin, mark = t.b.coins[mint], t.b.markets[t.w.places(mint).market].markPrice
-    curve = price_of(coin.x, coin.y)
-    assert mark == curve, f"mark {mark}, curve {curve}, the vault could spare {t.b._spare(coin)}"
+    exit_ = exit_price(coin, coin.x, coin.y)
+    assert mark == exit_, f"mark {mark}, exit price {exit_}, the vault could spare {t.b._spare(coin)}"
 
 
 def test_price_that_stops() -> None:
-    """While the vault has money, the mark follows the curve, also with a tier whose initial margin is hardly more than its maintenance
-    margin and a step. Step 4 of `tend` pays nothing while no more than a sixteenth of the target is missing, and the rest is enough for a
-    step: that is the last rule for a tier in SPEC 6.2."""
-    tier = Tier(im=1_600, mm=1_400, liq=100, step=200, max_long=100, max_short=100)
+    """While the vault has money, the mark follows the exit price, also with the largest step that a tier may have. Step 4 of `tend` pays
+    nothing while no more than a sixteenth of the target is missing, and the rest is enough for a step."""
+    tier = Tier(im=10_000, mm=6_000, liq=0, step=500, max_long=100, max_short=100)
     t = Twin(replace(ConfigTerms(), tiers=(tier,) * 3))
-    ann, whale = t.user(10**13), t.user(10**13)
+    ann, whale = t.user(10**14), t.user(10**14)
     mint = t.launch(whale)
-    for amount in 9_000 * USD, 100_000 * USD:
+    for amount in 90 * SOL, 1000 * SOL:
         t.do(whale.key, t.buy(whale, mint, amount))
-    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**11))
+    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**12))
     t.wait_and_tend(mint, 3)
     assert t.do(ann.key, t.trade(ann, mint, True, 10**10)).error is None
     t.do(whale.key, t.buy(whale, mint, t.b.coins[mint].x))
@@ -928,34 +1057,34 @@ def test_price_that_stops() -> None:
 
 
 def test_short_in_a_crash() -> None:
-    """Ann is short up to the limit, and the only holder sells all his coins at once, behind a `tend` that took everything out of Core that can
-    be missed. The mark follows as far as the vault has money. When she closes a half, less has to stay in Core, and it goes on."""
+    """Ann is short up to the limit, and the only holder sells all his coins at once, behind a `tend` that took everything out of Core that
+    can be missed. The mark follows as far as the vault has money. When she closes a half, less has to stay in Core, and it goes on."""
     t, shares = Twin(), []
-    ann, whale = t.user(10**11), t.user(10**11)
+    ann, whale = t.user(10**12), t.user(10**12)
     mint = t.launch(whale)
-    t.do(whale.key, t.buy(whale, mint, 1_000 * USD))
-    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**9))
+    t.do(whale.key, t.buy(whale, mint, 79 * SOL))
+    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**10))
     t.wait_and_tend(mint, 3)
     assert t.do(ann.key, t.tend(mint), t.trade(ann, mint, False, 10**12)).error is None
     t.wait_and_tend(mint, 5)
     first = t.b.coins[mint].mark
     assert t.do(whale.key, t.tend(mint, 1), t.sell(whale, mint, t.b.tokens[whale.coins[mint]])).error is None
     while not shares or shares[-1] < 1:
-        t.wait_and_tend(mint, 60)
+        t.wait_and_tend(mint, 120)
         coin = t.b.coins[mint]
-        shares.append((first - coin.mark) / (first - price_of(coin.x, coin.y)))
+        shares.append((first - coin.mark) / (first - exit_price(coin, coin.x, coin.y)))
         assert t.do(ann.key, t.refresh(t.folio(ann)), t.trade(ann, mint, True, coin.shorts // 2, reduce=True)).error is None
-    assert 0.5 < shares[0] < 0.6 and len(shares) == 2, shares
+    assert 0.5 < shares[0] < 0.95 and len(shares) == 2, shares
 
 
 def test_nine_coins() -> None:
     """One portfolio has room for eight markets. All of them trade together, and the ninth is refused."""
     t = Twin()
-    ann, whale = t.user(10**12), t.user(10**12)
+    ann, whale = t.user(10**13), t.user(10**13)
     mints = [t.launch(whale, tier=i % 3) for i in range(9)]
     for mint in mints:
-        t.do(whale.key, t.buy(whale, mint, 1_000 * USD))
-    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**10))
+        t.do(whale.key, t.buy(whale, mint, 10 * SOL))
+    t.do(ann.key, t.open_portfolio(ann), t.deposit(ann, t.folio(ann), 10**11))
     t.next()
     errors = [t.do(ann.key, t.tend(mint), t.refresh(t.folio(ann)), t.trade(ann, mint, i % 2 == 0, 10**7)).error
               for i, mint in enumerate(mints)]
@@ -964,11 +1093,11 @@ def test_nine_coins() -> None:
 
 def test_loss_that_is_not_booked() -> None:
     """Steps 4 and 5 count a loss before Core has booked it, as far as no unpaid gain covers it."""
-    for gain in 0, 3 * USD, 10**9:
+    for gain in 0, 300 * MILLI, 10**10:
         t, ann, mint = with_long()
         maker = t.b.folios[t.w.places(mint).maker]
         place, = maker.positions
-        t.put_vault(mint, maker.capital, replace(place, entryK=place.entryK + 10**10 * 5 * USD // place.rawBasis, posPnl=gain))
+        t.put_vault(mint, maker.capital, replace(place, entryK=place.entryK + 10**10 * 50 * MILLI // place.rawBasis, posPnl=gain))
         t.next()
         assert t.do(ann.key, t.tend(mint)).error is None
 
@@ -979,13 +1108,121 @@ def test_broke_vault() -> None:
     t, ann, mint = with_long()
     p = t.w.places(mint)
     place, = t.b.folios[p.maker].positions
-    t.put_vault(mint, 0, replace(place, entryK=place.entryK + 10**10 * 9 * USD // place.rawBasis))
-    t.put_tokens(p.usdc_vault, 0)
+    t.put_vault(mint, 0, replace(place, entryK=place.entryK + 10**10 * 90 * MILLI // place.rawBasis))
+    t.put_tokens(p.sol_vault, 0)
     t.next()
     assert t.do(ann.key, t.tend(mint)).error == CoreErr.INSUFFICIENT_MARGIN
     for step in (t.liquidate(p.maker), t.close_emptied(p.maker, ann.id), t.tend(mint), t.open(mint, ann), t.tend(mint)):
         assert t.do(ann.key, step).error is None
         t.next()
+
+
+def test_wallet_with_too_little() -> None:
+    """A wallet is empty, or it has the rent of an account without data. Otherwise the transaction is refused as a whole."""
+    t = Twin()
+    ann, ben = t.user(SOL), t.user(0)
+    mint = t.launch(ann)
+    vault, buy = t.w.places(mint).sol_vault, t.buy(ben, mint, MILLI)
+    for left, error in (rent(0) - 1, POOR), (1, POOR), (rent(0), None):
+        rest = t.b.sol[ben.id] - MILLI - t.b.terms.min_fee - left
+        assert t.do(ben.key, buy, t.send(ben, vault, rest)).error == error, left
+    for left, error in (rent(0) - 1, POOR), (0, None):
+        assert t.do(ben.key, t.send(ben, vault, rent(0) - left)).error == error, left
+
+
+def test_move_without_money() -> None:
+    """What waits for Raydium belongs to nobody in the sale. If the SOL vault had less, nothing would move, and nobody could sell."""
+    t = Twin()
+    ann = t.user(200 * SOL)
+    mint = t.launch(ann)
+    assert t.do(ann.key, t.buy(ann, mint, 90 * SOL)).error is None
+    vault, aside = t.w.places(mint).sol_vault, t.b.coins[mint].aside
+    sale = t.sell(ann, mint, 1_000_000 * COIN)
+    t.put_tokens(vault, aside - 1)
+    assert [t.do(ann.key, *steps).error for steps in (t.migrate(ann, mint), [sale])] == [Err.CASH] * 2
+    t.put_tokens(vault, aside)
+    assert t.do(ann.key, sale).error == Err.CASH
+    if t.w.has_raydium:
+        assert t.do(ann.key, *t.migrate(ann, mint)).error is None
+        assert t.b.tokens[vault] == 0
+    t.put_tokens(vault, SOL)
+    assert t.do(ann.key, sale).error is None
+
+
+def test_keep_in_parts() -> None:
+    """Each part is a 512th of the pool at most, and comes 50 slots after the last one. Raydium may still take the rest. At the end nothing
+    waits, and the pool has all of it."""
+    terms = ConfigTerms()
+    small = replace(terms, lp=terms.lp + terms.out * 4 // 5, out=terms.out - terms.out * 4 // 5)
+    for moved in range(1 + Twin().w.has_raydium):
+        t = Twin(small)
+        ann = t.user(200 * SOL)
+        mint = t.launch(ann)
+        assert t.do(ann.key, t.buy(ann, mint, 90 * SOL)).error is None
+        sold_out, keep, parts = t.b.coins[mint], t.keep(mint), 0
+        t.next(PATIENCE)
+        while (before := t.b.coins[mint]).aside:
+            assert t.do(ann.key, keep).error is None
+            coin = t.b.coins[mint]
+            assert 0 < (coin.x - before.x) * PART <= before.x and 0 < (coin.y - before.y) * PART <= before.y
+            if coin.aside:
+                assert t.do(ann.key, keep).error == Err.EARLY
+                t.next(PAUSE - 1)
+                assert t.do(ann.key, keep).error == Err.EARLY
+                t.next()
+            parts += 1
+            if moved and parts == 3:
+                assert t.do(ann.key, *t.migrate(ann, mint)).error is None
+                break
+        assert (coin.out == 0) == (not moved) and t.do(ann.key, keep).error == Err.MOVED
+        if not moved:
+            assert (coin.x, coin.y) == (sold_out.x + sold_out.aside, sold_out.y + sold_out.out) and parts > 10
+
+
+def test_coins_that_stay() -> None:
+    """Who buys behind net shorts, before the mark has followed, leaves the coins to the vault that this may cost it. So does who ends the
+    sale."""
+    for amount in 10 * SOL, 90 * SOL:
+        t = Twin()
+        ann, ben = t.user(200 * SOL), t.user(10 * SOL)
+        mint = t.launch(ann)
+        t.do(ann.key, t.buy(ann, mint, 40 * SOL))
+        t.do(ben.key, t.open_portfolio(ben), t.deposit(ben, t.folio(ben), 5 * SOL))
+        t.next()
+        assert t.do(ben.key, t.tend(mint), t.trade(ben, mint, False, 10**8)).error is None
+        t.wait_and_tend(mint, 20)
+        before, had = t.b.coins[mint], t.b.tokens[t.coins_of(ann, mint)]
+        _, gets, kept = before.bought(amount)
+        assert kept and t.do(ann.key, t.buy(ann, mint, amount, gets + 1)).error == Err.SLIPPAGE
+        assert t.do(ann.key, t.buy(ann, mint, amount, gets)).error is None
+        coin = t.b.coins[mint]
+        assert (t.b.tokens[ann.coins[mint]] - had, coin.others - before.others) == (gets, gets)
+        assert coin.stock >= before.stock + kept and (coin.status == 2) == (amount > 80 * SOL)
+        # nothing stays with the vault once the mark has followed
+        for _ in range(80):
+            t.next(4)
+            assert t.do(ann.key, t.tend(mint), t.refresh(t.folio(ben))).error is None
+        coin = t.b.coins[mint]
+        assert coin.mark == coin.exit() and not coin.bought(SOL // 20)[2]
+
+
+def test_last_coins() -> None:
+    """What stays with the vault is rounded up, and that can be more than a few last coins are. Who buys them gets one unit, and the sale
+    ends."""
+    t = Twin()
+    ann, ben = t.user(200 * SOL), t.user(10 * SOL)
+    mint = t.launch(ann)
+    t.do(ann.key, t.buy(ann, mint, 60 * SOL))
+    t.do(ben.key, t.open_portfolio(ben), t.deposit(ben, t.folio(ben), 5 * SOL))
+    t.next()
+    assert t.do(ben.key, t.tend(mint), t.trade(ben, mint, False, 10**8)).error is None
+    all_, *_ = t.b.coins[mint].bought(90 * SOL)
+    assert t.do(ann.key, t.buy(ann, mint, all_ - 60)).error is None  # what is left now costs 60 lamports
+    coin = t.b.coins[mint]
+    # with so many net shorts the exit price is a unit higher behind the purchase, and that is worth more than these coins
+    t.put_coin(mint, net_short=next(n for n in range(coin.net_short, 0, -1) if replace(coin, net_short=n).bought(SOL)[1] == 1))
+    assert t.do(ann.key, t.buy(ann, mint, SOL, 2)).error == Err.SLIPPAGE
+    assert t.do(ann.key, t.buy(ann, mint, SOL, 1)).error is None and t.b.coins[mint].status == 2
 
 
 def history(seed: int, steps: int) -> bool:
@@ -1005,8 +1242,8 @@ def history(seed: int, steps: int) -> bool:
 
 
 def test_histories() -> None:
-    """The last three seeds and the tests above are enough to see every condition true and false."""
-    failed = [seed for seed in (*range(20), 59, 67, 73) if not history(seed, 120)]
+    """The last seeds and the tests above are enough to see every condition true and false."""
+    failed = [seed for seed in (*range(20), 21, 44, 52, 98, 104, 119, 143, 194, 260) if not history(seed, 120)]
     assert not failed, f"seeds {failed}"
 
 

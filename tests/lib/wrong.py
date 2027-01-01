@@ -2,8 +2,8 @@
 look at the whole bank before and after each transaction.
 
     lab = Lab(w)
-    lab.refused(swap(ix, 3, eve.usdc), Err.KEY)      # refused with this error, and no account of the bank has changed
-    changes = lab.accepted(swap(ix, 3, eve.usdc))    # {key: (before, after)} of all accounts that have changed
+    lab.refused(swap(ix, 2, eve.wrapped), Err.KEY)   # refused with this error, and no account of the bank has changed
+    changes = lab.accepted(swap(ix, 2, eve.wrapped)) # {key: (before, after)} of all accounts that have changed
     lab.undo()                                       # the bank as it was before the last accepted transaction
     lab.twin(places.coin, owner=STRANGER)            # the address of a new account with the same bytes
     lab.edit(places.coin, Coin, creator_owed=1)      # writes fields of an account
@@ -26,6 +26,8 @@ from solders.signature import Signature
 from solders.transaction import Transaction
 
 from .core import INSTRUCTIONS_SYSVAR, SYSTEM_PROGRAM, TOKEN_PROGRAM, Core, Dex, Market, Portfolio, Terms, _r
+from .pad import RAYDIUM
+from .tokens import SOL_MINT
 from .world import SOL, Reply, User, World
 
 TOKEN_2022 = Pubkey.from_string("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
@@ -130,13 +132,10 @@ class Lab:
 
     def __init__(self, w: World):
         self.w, self.vm = w, w.vm
-        self.payer = w.new_key()  # pays every fee, and stands in no instruction
-        self.payer_id = self.payer.pubkey()
-        self.vm.airdrop(self.payer_id, 1_000 * SOL)
         self.vm.with_sigverify(False)
         w.transaction = self.numbered
         self.keys = {k.pubkey(): k for k in (w.admin, *(u.key for u in w.users))}
-        self.owners = [SYSTEM_PROGRAM, TOKEN_PROGRAM, TOKEN_2022, w.core_id, w.pad_id, STRANGER]
+        self.owners = [SYSTEM_PROGRAM, TOKEN_PROGRAM, TOKEN_2022, w.core_id, w.pad_id, RAYDIUM, STRANGER]
         self.script = w.new_key().pubkey()
         self.before: Bank = {}
 
@@ -150,9 +149,10 @@ class Lab:
     # all accounts
 
     def bank(self) -> Bank:
-        """Every account that a transaction could change, but the payer of the fees."""
+        """Every account that a transaction could change, but the payer of the network fees."""
+        payer = self.w.payer.pubkey()
         return {key: (a.owner, a.lamports, bytes(a.data))
-                for owner in self.owners for key, a in self.vm.get_program_accounts(owner) if key != self.payer_id}
+                for owner in self.owners for key, a in self.vm.get_program_accounts(owner) if key != payer}
 
     def changes(self, before: Bank) -> Changes:
         now = self.bank()
@@ -188,7 +188,7 @@ class Lab:
         keys = [Pubkey.from_bytes(raw[:i] + bytes([raw[i] ^ 1]) + raw[i + 1:]) for i in (7, 15, 23, 31)]
         for near in keys:
             self.put(near, there and self.state(key))
-            self.keys[near] = self.payer
+            self.keys[near] = self.w.payer
         return keys
 
     def poke(self, key: Pubkey, at: int, raw: bytes) -> None:
@@ -203,7 +203,7 @@ class Lab:
             self.poke(key, record.__dataclass_fields__[name].metadata["offset"], raw)
 
     def set_tokens(self, key: Pubkey, amount: int) -> None:
-        self.poke(key, 64, amount.to_bytes(8, "little"))
+        self.w.put_tokens(key, amount)
 
     # transactions
 
@@ -217,7 +217,7 @@ class Lab:
     def send(self, *steps: Instruction) -> Reply:
         """One transaction. Everybody who is marked as a signer has signed it."""
         signers = {m.pubkey: self.keys[m.pubkey] for ix in steps for m in ix.accounts if m.is_signer}
-        return self.w.try_send(steps, [self.payer, *signers.values()])
+        return self.w.try_send(steps, list(signers.values()))
 
     def refused(self, steps: Instruction | Sequence[Instruction], error: int | str) -> Reply:
         """One transaction that must fail with this error. The whole bank must be as before."""
@@ -298,7 +298,7 @@ class Lab:
     def own_dex(self, boss: User, context: Pubkey) -> OwnDex:
         """A dex of `boss` with one market, a portfolio of his, and a maker who names `context` as the account of his matcher."""
         dex, market, maker, taker, helper = (self.key().pubkey() for _ in range(5))
-        core = Core(self.w.core_id, dex, self.w.usdc_mint)
+        core = Core(self.w.core_id, dex, SOL_MINT)
         for key, size in (dex, Dex.SIZE), (market, Market.SIZE), (maker, Portfolio.SIZE), (taker, Portfolio.SIZE):
             self.put(key, (self.w.core_id, SOL, bytes(size)))  # as System's CreateAccount makes it for anybody
         terms = Terms(3_334, 1_800, 150, 0, 300, boss.id, boss.id)

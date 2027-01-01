@@ -70,8 +70,10 @@ function smooth(points: readonly Point[], steps = 5): Point[] {
     const [p, q, r, s] = [points[Math.max(0, i - 1)], points[i], points[i + 1], points[Math.min(points.length - 1, i + 2)]];
     for (let n = 0; n < steps; n++) {
       const t = n / steps;
-      const at = (k: 0 | 1) =>
-        0.5 * (2 * q[k] + (r[k] - p[k]) * t + (2 * p[k] - 5 * q[k] + 4 * r[k] - s[k]) * t * t + (3 * q[k] - p[k] - 3 * r[k] + s[k]) * t ** 3);
+      const at = (k: 0 | 1) => {
+        const [square, cube] = [2 * p[k] - 5 * q[k] + 4 * r[k] - s[k], 3 * q[k] - p[k] - 3 * r[k] + s[k]];
+        return 0.5 * (2 * q[k] + (r[k] - p[k]) * t + square * t * t + cube * t ** 3);
+      };
       out.push([at(0), at(1)]);
     }
   }
@@ -180,7 +182,10 @@ const leaves = (b: Brush, reach: number, y: number, width = 2.6) =>
 const tulip: Motif = (b, wild) => {
   leaves(b, 0.82 + wild * 0.18, 0.04);
   b.stroke("line", [[0, 0], [0.05, 0.2], [0, 0.42]], 1.3, "even");
-  b.form("pale", [[0, 0.36], [-0.36, 0.48], [-0.42, 0.74], [-0.32, 0.99], [-0.13, 0.84], [0, 0.98], [0.13, 0.84], [0.32, 0.99], [0.42, 0.74], [0.36, 0.48]]);
+  b.form("pale", [
+    [0, 0.36], [-0.36, 0.48], [-0.42, 0.74], [-0.32, 0.99], [-0.13, 0.84],
+    [0, 0.98], [0.13, 0.84], [0.32, 0.99], [0.42, 0.74], [0.36, 0.48],
+  ]);
   b.form("wash", [[0, 0.42], [-0.17, 0.62], [-0.13, 0.84], [0, 1], [0.13, 0.84], [0.17, 0.62]]);
   b.both((s) => {
     b.stroke("line", [[0, 0.36], [s * 0.36, 0.47], [s * 0.42, 0.74], [s * 0.32, 1]], 1.5);
@@ -198,7 +203,8 @@ const carnation: Motif = (b, wild) => {
     const at = (a: number, r: number): Point => [Math.sin(a) * r * 0.86, 0.42 + Math.cos(a) * r * 0.58];
     const mid = (from + to) / 2;
     const quarter = (to - from) / 4;
-    const edge = [at(from + 0.03, 0.9), at(from + quarter, 1.02), at(from + quarter * 1.5, 0.88), at(mid, 1.05), at(to - quarter * 1.5, 0.88), at(to - quarter, 1.02), at(to - 0.03, 0.9)];
+    const left = [at(from + 0.03, 0.9), at(from + quarter, 1.02), at(from + quarter * 1.5, 0.88)];
+    const edge = [...left, at(mid, 1.05), at(to - quarter * 1.5, 0.88), at(to - quarter, 1.02), at(to - 0.03, 0.9)];
     b.form(i % 2 ? "pale" : "wash", [at(mid, 0.12), ...edge], true);
     b.stroke("line", [at(from, 0.1), at(from, 0.92)], 0.8);
     b.stroke("line", [at(from, 0.92), ...edge.slice(1, -1), at(to, 0.92)], 0.8, "even", true);
@@ -212,7 +218,8 @@ const lotus: Motif = (b, wild) => {
   const petal = (lean: number, long: number, wide: number, layer: Layer) => {
     const [sin, cos] = [Math.sin(lean), Math.cos(lean)];
     const at = (x: number, y: number): Point => [x * cos + y * sin, 0.16 + y * cos * 0.98 - x * sin * 0.6];
-    b.form(layer, [at(0, 0), at(-wide, long * 0.45), at(-wide * 0.7, long * 0.78), at(0, long), at(wide * 0.7, long * 0.78), at(wide, long * 0.45)]);
+    const left = [at(0, 0), at(-wide, long * 0.45), at(-wide * 0.7, long * 0.78)];
+    b.form(layer, [...left, at(0, long), at(wide * 0.7, long * 0.78), at(wide, long * 0.45)]);
     b.both((s) => b.stroke("line", [at(0, 0), at(s * wide, long * 0.45), at(s * wide * 0.7, long * 0.78), at(0, long + 0.02)], 0.95));
   };
   b.both((s) => petal(s * 1.18, 0.78, 0.13, "pale"));
@@ -236,9 +243,13 @@ const sprig: Motif = (b, wild) => {
 };
 
 const cloud: Motif = (b) => {
-  b.form("pale", [[0, 0.32], [-0.3, 0.22], [-0.7, 0.3], [-0.8, 0.56], [-0.5, 0.74], [-0.3, 0.7], [-0.24, 0.92], [0, 1], [0.24, 0.92], [0.3, 0.7], [0.5, 0.74], [0.8, 0.56], [0.7, 0.3], [0.3, 0.22]]);
+  b.form("pale", [
+    [0, 0.32], [-0.3, 0.22], [-0.7, 0.3], [-0.8, 0.56], [-0.5, 0.74], [-0.3, 0.7], [-0.24, 0.92],
+    [0, 1], [0.24, 0.92], [0.3, 0.7], [0.5, 0.74], [0.8, 0.56], [0.7, 0.3], [0.3, 0.22],
+  ]);
   b.both((s) => {
-    b.stroke("line", [[0, 0.3], [s * 0.34, 0.2], [s * 0.74, 0.3], [s * 0.82, 0.56], [s * 0.54, 0.75], [s * 0.34, 0.6], [s * 0.48, 0.46], [s * 0.6, 0.54]], 1.4);
+    const curl: Point[] = [[s * 0.54, 0.75], [s * 0.34, 0.6], [s * 0.48, 0.46], [s * 0.6, 0.54]];
+    b.stroke("line", [[0, 0.3], [s * 0.34, 0.2], [s * 0.74, 0.3], [s * 0.82, 0.56], ...curl], 1.4);
     b.stroke("line", [[s * 0.3, 0.68], [s * 0.27, 0.9], [0, 1.01]], 1.4);
     b.stroke("line", [[0, 0.86], [s * 0.13, 0.76], [s * 0.07, 0.62], [0, 0.66]], 0.9);
   });

@@ -1,5 +1,5 @@
 /** Every refusal of the programs, and of Solana itself, as one plain sentence. */
-import { METADATA_PROGRAM, SYSTEM_PROGRAM } from "./addresses.ts";
+import { METADATA_PROGRAM, RAYDIUM, SYSTEM_PROGRAM } from "./addresses.ts";
 import type { ErrorCode } from "./engine.ts";
 
 type Table = Readonly<Record<string, string>>;
@@ -20,6 +20,8 @@ const PAD: Table = {
   1011: "There is no such leverage.",
   1012: "An account is not the program that is needed here.",
   1013: "A signature is missing.",
+  1014: "Nothing waits for Raydium, because the sale is not over or the coin has moved already.",
+  1015: "The coin can still move to Raydium, so its money keeps waiting for that.",
   1020: "The amount is too small, or its costs would take all of it.",
   1021: "The price has moved further than your slippage allows, so try again.",
   1022: "The vault does not have enough money at hand for this sale, so sell less or try again later.",
@@ -29,6 +31,7 @@ const PAD: Table = {
   1033: "The market has no fresh price yet, so try again in a moment.",
   1034: "The position of the vault has changed, so try again.",
   1035: "Nothing more fits on this side of the market right now.",
+  1036: "The price for longs and shorts still has to follow the coin's, so try again in a minute.",
 };
 
 /** docs/CORE.md. */
@@ -45,7 +48,7 @@ const CORE: Table = {
   109: "The same account was passed twice.",
   110: "The markets do not fit the open positions, so read them again.",
   111: "This trading balance belongs to somebody else.",
-  112: "This is not an account for USDC.",
+  112: "This is not a token account for SOL.",
   113: "This is not the vault of Percolator.",
   114: "The market cannot hold more open positions.",
   116: "The position has enough margin and cannot be liquidated.",
@@ -58,7 +61,15 @@ const CORE: Table = {
   125: "There is no position in this market.",
   126: "The market has a price from this slot already.",
   127: "The account belongs to another exchange.",
-  130: "The curve is too far from the market price, so try a smaller size or wait a moment.",
+  130: "The coin's price is too far from the one for longs and shorts, so try a smaller size or wait.",
+};
+
+/** What a trade or a claim can meet on Raydium. */
+const POOL: Table = {
+  6000: "Raydium does not take this right now, so try again later.",
+  6005: "The price on Raydium has moved further than your slippage allows, so try again.",
+  6006: "The amount is too small for Raydium.",
+  6014: "No fees wait on Raydium for this coin right now.",
 };
 
 const TOKEN: Table = {
@@ -105,6 +116,7 @@ const NAMES: Table = {
   UnsupportedProgramId: "A program of this transaction does not exist on this network.",
   ComputationalBudgetExceeded: "The transaction needs more compute units than it asked for.",
   ProgramFailedToComplete: "The transaction needs more compute units than it asked for.",
+  MaxInstructionTraceLengthExceeded: "The transaction has too many steps, so try again.",
   BlockhashNotFound: "The transaction came too late, so try again.",
   InsufficientFundsForFee: "There is not enough SOL in the wallet for the network fee.",
   InsufficientFundsForRent: "There is not enough SOL in the wallet for the new accounts.",
@@ -116,9 +128,15 @@ const NAMES: Table = {
   ProgramAccountNotFound: "A program of this transaction does not exist on this network.",
 };
 
+/** What this SDK refuses or reports itself. */
+const OWN: Table = {
+  ForeignAccount: "The token account of this wallet belongs to somebody else by now, so nothing is paid into it.",
+  NoAnswer: "The network stopped answering, so look whether the transaction went through before you try again.",
+};
+
 /** One sentence for a number or a name, as `{ error }` of the math has it. */
 export function explain(code: ErrorCode): string {
-  return PAD[code] ?? CORE[code] ?? TOKEN[code] ?? NAMES[code] ?? `The transaction was refused with ${code}.`;
+  return PAD[code] ?? CORE[code] ?? POOL[code] ?? TOKEN[code] ?? NAMES[code] ?? OWN[code] ?? `The transaction was refused with ${code}.`;
 }
 
 export type Failure = { readonly code: ErrorCode; readonly sentence: string };
@@ -134,6 +152,7 @@ export function failureOf(err: unknown, logs: readonly string[] = []): Failure {
   const refused = logs.map((line) => /^Program (\w+) failed: /.exec(line)?.[1]).find((program) => program !== undefined);
   if (refused === SYSTEM_PROGRAM.toBase58() && SYSTEM[code]) return { code, sentence: SYSTEM[code] };
   if (refused === METADATA_PROGRAM.toBase58()) return { code, sentence: `Metaplex refused the name or the picture with ${code}.` };
+  if (refused === RAYDIUM.toBase58() && !POOL[code]) return { code, sentence: `Raydium refused this with ${code}.` };
   return { code, sentence: explain(code) };
 }
 

@@ -21,13 +21,22 @@ function sentence(error: WalletError, adapter?: Adapter): string {
   const text = (error.message || (error.error as Error | undefined)?.message || "").toString();
   if (/reject|denied|declin|cancel|closed/i.test(text)) return `${wallet} declined.`;
   if (error.name === "WalletNotReadyError") return `${wallet} is not installed in this browser.`;
-  return text ? text.slice(0, 160) : `${wallet} reported an error.`;
+  return text ? `${wallet} could not connect: ${text.slice(0, 160)}` : `${wallet} could not connect.`;
 }
 
 export function WalletProvider({ children }: { children: ReactNode }) {
   const [problem, setProblem] = useState<string>();
-  const onError = useCallback((error: WalletError, adapter?: Adapter) => setProblem(sentence(error, adapter)), []);
-  const shared = useMemo(() => ({ problem, clear: () => setProblem(undefined) }), [problem]);
+  // A page that opens only looks whether the wallet is still there. Nobody has to hear that it is locked before he has asked for it.
+  const asked = useRef(false);
+  // A signature that was refused is told beside its button, and a wallet that is gone by the button to connect one.
+  const onError = useCallback((error: WalletError, adapter?: Adapter) => {
+    if (asked.current && !/^Wallet(Sign|Disconnect)/.test(error.name)) setProblem(sentence(error, adapter));
+  }, []);
+  const clear = useCallback(() => {
+    asked.current = true;
+    setProblem(undefined);
+  }, []);
+  const shared = useMemo(() => ({ problem, clear }), [problem, clear]);
   return (
     <ConnectionProvider endpoint={RPC_URL} config={CONFIG}>
       <AdapterProvider wallets={EXTRA} autoConnect onError={onError} localStorageKey="percolean:wallet">

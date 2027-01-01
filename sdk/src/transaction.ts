@@ -7,9 +7,23 @@ import {
   TransactionMessage,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { type Addresses, INSTRUCTIONS_SYSVAR, NOBODY, SYSTEM_PROGRAM, TOKEN_PROGRAM } from "./addresses.ts";
+import type { Action } from "./actions.ts";
+import {
+  type Addresses,
+  ATA_PROGRAM,
+  INSTRUCTIONS_SYSVAR,
+  NOBODY,
+  RAYDIUM,
+  RAYDIUM_AUTHORITY,
+  RAYDIUM_FEES,
+  SOL_MINT,
+  SYSTEM_PROGRAM,
+  TOKEN_PROGRAM,
+} from "./addresses.ts";
 import { type Failure, failureOf } from "./errors.ts";
+import type { Config } from "./layout.ts";
 import { LATER, caughtUp } from "./read.ts";
+import { base58 } from "./wire.ts";
 
 /** What a network lets through at most. */
 export const MOST_BYTES = 1_232;
@@ -67,7 +81,7 @@ export function bytesOf(
 }
 
 /**
- * A compute limit for a transaction that took `used` units in a simulation. A `tend` in it can take 16,000 more by the time it
+ * A compute limit for a transaction that took `used` units in a simulation. A `tend` in it can take 15,000 more by the time it
  * runs, if there is a new price then or if money has to move.
  */
 export const unitsFor = (used: number) => Math.min(MOST_UNITS, used + Math.ceil(used / 10) + 20_000);
@@ -76,13 +90,17 @@ export const unitsFor = (used: number) => Math.min(MOST_UNITS, used + Math.ceil(
  * The addresses for a lookup table: all that the transactions of different coins and users share. The programs that a transaction
  * calls itself always stand in the transaction.
  */
-export const sharedAddresses = (at: Addresses): PublicKey[] => {
-  return [at.config, at.dex, at.coreVault, at.quoteMint, at.core, TOKEN_PROGRAM, SYSTEM_PROGRAM, INSTRUCTIONS_SYSVAR];
+export const sharedAddresses = (at: Addresses, config: Config): PublicKey[] => {
+  const raydium = [RAYDIUM, RAYDIUM_AUTHORITY, RAYDIUM_FEES, config.ammConfig];
+  return [at.config, at.dex, at.coreVault, at.core, SOL_MINT, TOKEN_PROGRAM, ATA_PROGRAM, SYSTEM_PROGRAM, INSTRUCTIONS_SYSVAR, ...raydium];
 };
 
 /** The part of a web3.js Connection that is used to send. */
 export type SendRpc = {
-  getLatestBlockhash(commitment: "confirmed"): Promise<{ readonly blockhash: string; readonly lastValidBlockHeight: number }>;
+  getLatestBlockhashAndContext(commitment: "confirmed"): Promise<{
+    readonly context: { readonly slot: number };
+    readonly value: { readonly blockhash: string; readonly lastValidBlockHeight: number };
+  }>;
   simulateTransaction(
     transaction: VersionedTransaction,
     config: { commitment: "confirmed"; minContextSlot: number; sigVerify: false; replaceRecentBlockhash: true },
@@ -92,9 +110,9 @@ export type SendRpc = {
   }>;
   sendRawTransaction(bytes: Uint8Array, options: { skipPreflight: true; maxRetries: 0 }): Promise<string>;
   getSignatureStatuses(signatures: string[]): Promise<{
+    readonly context: { readonly slot: number };
     readonly value: readonly ({ readonly slot: number; readonly err: unknown; readonly confirmationStatus?: string } | null)[];
   }>;
-  getBlockHeight(commitment: "confirmed"): Promise<number>;
 };
 
 /** `slot`: where it would have been executed. */
@@ -127,48 +145,93 @@ export type SendOptions = Omit<Frame, "blockhash" | "units"> & {
   readonly onStep?: (step: Step, signature?: string) => void;
   /** How long to wait between two questions whether the transaction is confirmed, in ms. Each time it is sent again. */
   readonly pause?: number;
+  /** The slot of an earlier transaction that this one builds on. */
+  readonly since?: number;
 };
 
 /** `slot`: where it was executed. Give it to the next read as `since`. */
 export type Sent = { readonly signature: string; readonly slot: number; readonly units: number };
-/** `signature` is there if the transaction was sent. */
+/** `signature` is there if the transaction was sent. `logs`: of the refused simulation, or the last error of sending. */
 export type NotSent = Failure & { readonly signature?: string; readonly logs: readonly string[] };
+
+/** The place of a signature that is missing: 64 bytes of 0. */
+const NOBODY_SIGNED = base58(new Uint8Array(64));
+/** For how many blocks a blockhash is good. */
+const BLOCKS = 150;
+/** How long to go on if the network says nothing new, in ms. */
+const PATIENCE = 90_000;
+/** A node forgets a signature after 300 slots. If nothing was heard for this long, in ms, it proves nothing that it knows of none. */
+const MEMORY = 45_000;
 
 /**
  * Simulates, signs, sends, and waits until the transaction is confirmed or cannot be any more. What the programs refuse comes back
- * as `failure`, mostly before the wallet is asked. An error of the network or of the wallet is thrown.
+ * as `failure`, mostly before the wallet is asked. An error of the network or of the wallet is thrown only as long as nothing has been
+ * sent. After that the failure `NoAnswer` says that the network was silent for too long, and that the end is not known.
  */
 export async function send(
   rpc: SendRpc,
   instructions: readonly TransactionInstruction[],
-  { sign, onStep = () => {}, pause = 1_000, ...frame }: SendOptions,
+  { sign, onStep = () => {}, pause = 1_000, since, ...frame }: SendOptions,
 ): Promise<{ readonly sent: Sent } | { readonly failure: NotSent }> {
   onStep("simulating");
-  let tried = await simulate(rpc, instructions, frame);
+  let tried = await simulate(rpc, instructions, frame, since);
   // The node looks at a slot that has passed. The price for Core can take a step after it, and an order is made for the price then.
   if (tried.failure) tried = await simulate(rpc, instructions, frame, tried.slot + LATER);
   if (tried.failure) return { failure: { ...tried.failure, logs: tried.logs } };
 
-  const { blockhash, lastValidBlockHeight } = await rpc.getLatestBlockhash("confirmed");
+  const { context, value } = await rpc.getLatestBlockhashAndContext("confirmed");
+  const { blockhash } = value;
   onStep("signing");
   const signed = await sign(buildTransaction(instructions, { ...frame, blockhash, units: unitsFor(tried.units) }));
+  const signature = base58(signed.signatures[0]!);
+  // as when the user has changed the account in his wallet
+  if (signature === NOBODY_SIGNED) throw new Error("it signed for another account");
+  // A wallet can put in a newer blockhash, and then the transaction lives longer. No blockhash is newer than the one that the node has now.
+  const isOurs = signed.message.recentBlockhash === blockhash;
+  const { lastValidBlockHeight } = isOurs ? value : (await rpc.getLatestBlockhashAndContext("confirmed")).value;
   const bytes = signed.serialize();
 
-  // The same bytes again until they are confirmed: they can be executed only once, and a node may drop them.
-  const again = () => rpc.sendRawTransaction(bytes, { skipPreflight: true, maxRetries: 0 });
+  // The same bytes again until they are confirmed: they can be executed only once, and a node may drop them. After an error it can have
+  // them all the same, also at the first time.
+  let logs: string[] = [];
+  const again = async () => {
+    logs = await rpc.sendRawTransaction(bytes, { skipPreflight: true, maxRetries: 0 }).then(() => [], (problem) => [String(problem)]);
+  };
+  const failed = (code: string) => ({ failure: { ...failureOf(code), signature, logs } });
+  let [newest, heard] = [context.slot, Date.now()];
   onStep("sending");
-  const signature = await again();
+  await again();
   onStep("confirming", signature);
-  for (let tooLate = false; ; ) {
-    const [status] = (await rpc.getSignatureStatuses([signature])).value;
+  /** A slot in which the blockhash was too old. */
+  let over = Infinity;
+  for (;;) {
+    const asked = Date.now();
+    const answer = await rpc.getSignatureStatuses([signature]).catch(() => null);
+    const status = answer?.value[0];
     if (status && status.confirmationStatus !== "processed") {
       if (status.err === null) return { sent: { signature, slot: status.slot, units: tried.units } };
       return { failure: { ...failureOf(status.err), signature, logs: [] } };
     }
-    if (tooLate) return { failure: { ...failureOf("BlockhashNotFound"), signature, logs: [] } };
+    const isUnknown = answer !== null && !status;
+    if (Date.now() - heard > (isUnknown ? MEMORY : PATIENCE)) return failed("NoAnswer");
+    // a node that is behind does not know yet what has come in at the last moment
+    if (isUnknown && answer.context.slot >= over) return failed("BlockhashNotFound");
     await new Promise((done) => setTimeout(done, pause));
-    // it can have come in at the last moment, so the state is asked for once more after this
-    tooLate = (await rpc.getBlockHeight("confirmed")) > lastValidBlockHeight;
-    if (!tooLate) await again().catch(() => {});
+    if (over < Infinity) continue;
+    const latest = await rpc.getLatestBlockhashAndContext("confirmed").catch(() => null);
+    if (latest && latest.value.lastValidBlockHeight > lastValidBlockHeight + BLOCKS) over = latest.context.slot;
+    else if (!status) await again();
+    if (answer && latest && latest.context.slot > newest) [newest, heard] = [latest.context.slot, asked];
   }
+}
+
+/** Sends an action: each part of what has to come first, and then the action itself. The wallet signs each of these transactions. */
+export async function sendAction(rpc: SendRpc, { first = [], instructions }: Action, options: SendOptions): ReturnType<typeof send> {
+  let since = options.since;
+  for (const part of first) {
+    const result = await send(rpc, part, { ...options, since });
+    if ("failure" in result) return result;
+    since = result.sent.slot;
+  }
+  return send(rpc, instructions, { ...options, since });
 }

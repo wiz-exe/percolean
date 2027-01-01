@@ -16,10 +16,10 @@ from lib.world import World  # noqa: E402
 
 def test_open_with_another_hand():
     w = World()
-    ann, eve = w.user(100), w.user(100)
+    ann, eve = w.user(), w.user()
     mint = w.launch(ann, market=False)
     good = w.pad.open(eve.id, mint)
-    helper = w.user(0)
+    helper = w.user()
     metas = list(good.accounts)
     metas[6] = AccountMeta(helper.id, True, False)
     w.send([Instruction(good.program_id, bytes(good.data), metas)], [eve.key, helper.key], fails=Err.ADDRESS)

@@ -5,8 +5,10 @@ whole bank is as before.
 """
 import sys
 from dataclasses import astuple, replace
+from itertools import permutations, product
 from pathlib import Path
 from struct import pack
+from typing import Callable
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -17,9 +19,13 @@ from solders.token.state import Mint  # noqa: E402
 
 from lib.core import INSTRUCTIONS_SYSVAR, NOBODY, TOKEN_PROGRAM, _r, _s, _w  # noqa: E402
 from lib.core import Ask, Order, Portfolio, Side, encode_request  # noqa: E402
-from lib.keeper import collect  # noqa: E402
-from lib.pad import SUPPLY, Coin, Config, ConfigTerms, Err, Event, Op, Tier  # noqa: E402
-from lib.world import COIN, SOL, USD, World  # noqa: E402
+from lib.core import Err as Core  # noqa: E402
+from lib.keeper import collect, follow  # noqa: E402
+from lib.pad import FIRST_MONEY, LEAST_MARGIN, PART, PATIENCE, PAUSE, POOL_BYTES, RAYDIUM, SUPPLY  # noqa: E402
+from lib.pad import Coin, Config, ConfigTerms, Err, Event, Op, Tier  # noqa: E402
+from lib.raydium import AMM_CONFIG, AmmConfig  # noqa: E402
+from lib.tokens import SOL_MINT, rent  # noqa: E402
+from lib.world import COIN, MILLI, SOL, World  # noqa: E402
 from lib.wrong import STRANGER, TOKEN_2022, Lab, run, swap, with_data  # noqa: E402
 
 MOST = 2**64 - 1
@@ -30,21 +36,21 @@ class Bench:
 
     def __init__(self, tier: int = 1):
         self.w = w = World()
-        self.ann, self.bob, self.eve = w.user(20_000), w.user(20_000), w.user(20_000)
+        self.ann, self.bob, self.eve = w.user(200), w.user(200), w.user(200)
         self.mint = w.launch(self.ann, tier)
         self.at = w.places(self.mint)
-        w.buy(self.ann, self.mint, 2_000 * USD)
-        w.buy(self.eve, self.mint, 100 * USD)
+        w.buy(self.ann, self.mint, 20 * SOL)
+        w.buy(self.eve, self.mint, SOL)
         self.follow()
-        w.deposit(self.eve, 1_000 * USD)
+        w.deposit(self.eve, 10 * SOL)
         self.lab = Lab(w)
 
     def follow(self) -> None:
-        """The price for Core goes to the curve's."""
+        """The price for Core goes to the exit price."""
         while True:
             self.w.next(2)
             self.w.tend(self.mint)
-            if self.w.market(self.mint).markPrice == self.price:
+            if self.w.market(self.mint).markPrice == self.coin.exit():
                 return
 
     @property
@@ -61,10 +67,27 @@ class Bench:
         return self.w.trade_ix(self.eve, self.mint, buys, quantity, reduce=reduce)
 
     def buy(self, amount: int, least: int = 0) -> Instruction:
-        return self.w.pad.buy(self.eve.id, self.mint, self.eve.usdc, self.eve.coins[self.mint], amount, least)
+        return self.w.pad.buy(self.eve.id, self.mint, self.eve.coins[self.mint], amount, least)
 
     def sell(self, amount: int, least: int = 0) -> Instruction:
-        return self.w.pad.sell(self.eve.id, self.mint, self.eve.usdc, self.eve.coins[self.mint], amount, least)
+        return self.w.pad.sell(self.eve.id, self.mint, self.eve.coins[self.mint], amount, least)
+
+    def fresh(self) -> tuple[bytes, Pubkey]:
+        """The salt of a mint that ann can launch, and the mint."""
+        salt = self.w.salt(self.ann.id)
+        return salt, self.w.pad.mint_of(self.ann.id, salt)
+
+    def waiting(self) -> Pubkey:
+        """Another coin of ann. Its sale ended so long ago that it may keep what waits for Raydium. The mover has his two accounts, and
+        SOL."""
+        w = self.w
+        mint = w.launch(self.ann)
+        w.buy(self.ann, mint, 100 * SOL)
+        at, pool = w.places(mint), w.pad.pool_of(mint)
+        w.token_account(SOL_MINT, at.mover, SOL, pool.mover_sol)
+        w.token_account(mint, at.mover, 0, pool.mover_coins)
+        self.lab.edit(at.coin, Coin, ended=w.slot - PATIENCE)
+        return mint
 
 
 def spoiled(lab: Lab, key: Pubkey, magic: int):
@@ -83,15 +106,18 @@ def spoiled(lab: Lab, key: Pubkey, magic: int):
 
 def all_instructions() -> list[tuple[Lab, Instruction]]:
     """One good instruction of each op but `quote`, and the bank in which it is good. There a new mint of ann waits for its
-    launch, and eve is named for the coin."""
+    launch, eve is named for the coin, and another coin is sold out. `migrate` is good only if Raydium's program is there."""
     b, fresh = Bench(), World(config=False)
-    w, pad, ann, mint = b.w, b.w.pad, b.ann.id, b.w.pad.mint_of(b.ann.id, bytes(32))
-    b.lab.accepted([pad.new_mint(ann, bytes(32)), pad.offer(ann, b.at.coin, b.eve.id)])
-    others = [pad.set_config(w.admin.pubkey(), w.treasury, w.terms), pad.new_mint(ann, b"\1" * 32), pad.launch(ann, mint),
-              pad.open(b.eve.id, b.mint), b.buy(USD), b.sell(10**12), pad.tend(b.mint), pad.open_portfolio(ann),
-              pad.claim_creator(ann, b.mint, b.ann.usdc), pad.claim_protocol(b.mint, w.treasury),
-              pad.offer(ann, b.at.coin, b.bob.id), pad.accept(b.eve.id, b.at.coin)]
-    return [(Lab(fresh), fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury)), *((b.lab, ix) for ix in others)]
+    w, pad, ann, sold_out = b.w, b.w.pad, b.ann.id, b.waiting()
+    salt, mint = b.fresh()
+    b.lab.accepted([pad.new_mint(ann, salt), pad.offer(ann, b.at.coin, b.eve.id)])
+    others = [pad.set_config(w.admin.pubkey(), w.treasury, AMM_CONFIG, w.terms), pad.new_mint(ann, w.salt(ann)), pad.launch(ann, mint),
+              pad.open(b.eve.id, b.mint), b.buy(10 * MILLI), b.sell(10**12), pad.tend(b.mint), pad.open_portfolio(ann),
+              pad.claim_creator(ann, b.mint), pad.claim_protocol(b.mint, w.treasury), pad.offer(ann, b.at.coin, b.bob.id),
+              pad.accept(b.eve.id, b.at.coin), pad.collect(sold_out), pad.keep(sold_out)]
+    if w.has_raydium:
+        others.append(pad.migrate(b.eve.id, sold_out, AMM_CONFIG))
+    return [(Lab(fresh), fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury, AMM_CONFIG)), *((b.lab, ix) for ix in others)]
 
 
 def test_1000_call():
@@ -99,7 +125,7 @@ def test_1000_call():
     Lengths and numbers of accounts: test_accounts.py."""
     for lab, ix in all_instructions():
         lab.refused(with_data(ix, b""), Err.CALL)
-        for op in range(14, 256):
+        for op in range(len(Op), 256):
             lab.refused(with_data(ix, bytes([op]) + bytes(ix.data)[1:]), Err.CALL)
     b = Bench()
     tend = b.w.pad.tend(b.mint)
@@ -111,20 +137,23 @@ def test_1000_call():
 def test_1001_config():
     b = Bench()
     w, lab, pad, admin, config = b.w, b.lab, b.w.pad, b.w.admin.pubkey(), b.w.pad.config
-    salt = bytes(32)
+    (salt, mint), sold_out = b.fresh(), b.waiting()
     lab.accepted(pad.new_mint(b.ann.id, salt))
-    readers = {1: pad.set_config(admin, w.treasury, w.terms), 2: pad.launch(b.ann.id, pad.mint_of(b.ann.id, salt)),
-               3: pad.open(b.eve.id, b.mint), 4: pad.claim_protocol(b.mint, w.treasury), 5: pad.offer(admin, config, b.eve.id)}
-    for ix in readers.values():
+    offer = pad.offer(admin, config, b.eve.id)
+    readers = [(pad.set_config(admin, w.treasury, AMM_CONFIG, w.terms), 1), (pad.launch(b.ann.id, mint), 1),
+               (pad.open(b.eve.id, b.mint), 2), (pad.claim_protocol(b.mint, w.treasury), 4), (offer, 1)]
+    if w.has_raydium:
+        readers.append((pad.migrate(b.eve.id, sold_out, AMM_CONFIG), 9))
+    for ix, _ in readers:
         lab.accepted(ix)
         lab.undo()
     for size in spoiled(lab, config, 0):
-        for ix in readers.values():
-            # offer and accept tell a config from a coin by its 512 bytes
-            lab.refused(ix, Err.COIN if ix is readers[5] and size != 512 else Err.CONFIG)
+        for ix, _ in readers:
+            # offer and accept tell a config from a coin by its 544 bytes
+            lab.refused(ix, Err.COIN if ix is offer and size != Config.SIZE else Err.CONFIG)
     blank = w.new_key().pubkey()  # what anybody can make with System's CreateAccount
-    lab.put(blank, (w.pad_id, 10**9, bytes(512)))
-    for ix, place in (readers[1], 1), (readers[2], 1), (readers[3], 2), (readers[4], 0), (readers[5], 1):
+    lab.put(blank, (w.pad_id, 10**9, bytes(Config.SIZE)))
+    for ix, place in readers:
         lab.refused(swap(ix, place, blank), Err.CONFIG)
         if ix.accounts[place].is_writable:
             lab.refused(swap(ix, place, writes=False), Err.CONFIG)
@@ -134,62 +163,72 @@ def test_1002_coin():
     b = Bench()
     w, lab, pad = b.w, b.lab, b.w.pad
     lab.accepted(pad.offer(b.ann.id, b.at.coin, b.eve.id))
-    readers = [(pad.open(b.eve.id, b.mint), 1), (b.buy(USD), 1), (b.sell(10**12), 1), (pad.tend(b.mint), 0),
-               (pad.claim_creator(b.ann.id, b.mint, b.ann.usdc), 1), (pad.claim_protocol(b.mint, w.treasury), 1),
+    sold_out = b.waiting()
+    readers = [(pad.open(b.eve.id, b.mint), 1), (b.buy(10 * MILLI), 1), (b.sell(10**12), 1), (pad.tend(b.mint), 0),
+               (pad.claim_creator(b.ann.id, b.mint), 1), (pad.claim_protocol(b.mint, w.treasury), 1),
                (pad.offer(b.ann.id, b.at.coin, b.bob.id), 1), (pad.accept(b.eve.id, b.at.coin), 1)]
-    for ix, _ in readers:
+    late = [(pad.collect(sold_out), 0), (pad.keep(sold_out), 0)]
+    if w.has_raydium:
+        late.append((pad.migrate(b.eve.id, sold_out, AMM_CONFIG), 1))
+    for ix, _ in readers + late:
         lab.accepted(ix)
         lab.undo()
     quote = Instruction(w.pad_id, request(b, True, 1_000), [_w(b.at.coin), _r(b.at.maker), _r(INSTRUCTIONS_SYSVAR)])
     lab.refused(quote, Err.CALLER)  # nobody may call it, but the coin is checked first
     readers.append((quote, 0))
-    for _ in spoiled(lab, b.at.coin, 144):
-        for ix, _ in readers:
-            lab.refused(ix, Err.COIN)
+    for coin, its_readers in (b.at.coin, readers), (w.places(sold_out).coin, late):
+        for _ in spoiled(lab, coin, 144):
+            for ix, _ in its_readers:
+                lab.refused(ix, Err.COIN)
     blank = w.new_key().pubkey()
-    lab.put(blank, (w.pad_id, 10**9, bytes(704)))
-    for ix, place in readers:
+    lab.put(blank, (w.pad_id, 10**9, bytes(Coin.SIZE)))
+    for ix, place in readers + late:
         lab.refused(swap(ix, place, blank), Err.COIN)
         lab.refused(swap(ix, place, writes=False), Err.COIN)
 
 
 def test_1003_key():
-    """A key that is not the stored one, and the quote mint and the treasury that a config may have."""
+    """A key that is not the stored one, and the quote mint, the treasury and the record of Raydium that a config may have."""
     b = Bench()
     w, lab, pad, at, admin = b.w, b.lab, b.w.pad, b.at, b.w.admin.pubkey()
-    lab.accepted(pad.new_mint(b.ann.id, bytes(32)))
+    (salt, mint), sold_out = b.fresh(), b.waiting()
+    lab.accepted(pad.new_mint(b.ann.id, salt))
     other = w.new_key().pubkey()
-    for ix, places in ((pad.launch(b.ann.id, pad.mint_of(b.ann.id, bytes(32))), [6]), (pad.open(b.eve.id, b.mint), [3]),
-                       (b.buy(USD), [4, 5]), (b.sell(10**12), [4, 5]), (pad.tend(b.mint), [1, 2, 4]),
-                       (pad.claim_creator(b.ann.id, b.mint, b.ann.usdc), [2]), (pad.claim_protocol(b.mint, w.treasury), [2, 3])):
+    for ix, places in ((pad.launch(b.ann.id, mint), [6]), (pad.open(b.eve.id, b.mint), [3]),
+                       (b.buy(10 * MILLI), [3, 4]), (b.sell(10**12), [3, 4]), (pad.tend(b.mint), [1, 2, 4]),
+                       (pad.claim_creator(b.ann.id, b.mint), [2]), (pad.claim_protocol(b.mint, w.treasury), [0, 2]),
+                       (pad.migrate(b.eve.id, sold_out, AMM_CONFIG), [2, 3, 10, 12, 13]), (pad.collect(sold_out), [1])):
         for place in places:
             right = ix.accounts[place].pubkey
             for key in other, lab.twin(right), *lab.near(right):
                 lab.refused(swap(ix, place, key), Err.KEY)
+    lab.put(pad.pool_of(sold_out).mover_sol, None)
+    lab.refused(pad.collect(sold_out), Err.KEY)  # the mover has no account for SOL
 
-    good = w.token_account(w.usdc_mint, other, 0)
-    _, lamports, data = lab.state(good)
-    set_config, fresh = pad.set_config(admin, good, w.terms), World(config=False)
-    lab.accepted(set_config)
-    init, first = fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury), Lab(fresh)
-    of_token = {
-        "another mint": data[:31] + bytes([data[31] ^ 1]) + data[32:], "not initialised": data[:108] + b"\0" + data[109:],
-        "frozen": data[:108] + b"\2" + data[109:], "too long": data + b"\0", "too short": data[:-1], "closed": b"",
-        "a mint": lab.state(w.usdc_mint)[2]}
-    for owner, raw in *((TOKEN_PROGRAM, raw) for raw in of_token.values()), (TOKEN_2022, data), (STRANGER, data):
-        lab.put(good, (owner, lamports, raw))
-        lab.refused(set_config, Err.KEY)
-        first.put(fresh.treasury, (owner, lamports, raw if raw != data else first.state(fresh.treasury)[2]))
-        first.refused(init, Err.KEY)
-
-    fresh.token_account(fresh.usdc_mint, fresh.admin.pubkey(), 0, fresh.treasury)
-    _, lamports, data = first.state(fresh.usdc_mint)
-    five, seven, not_initialised = data[:44] + b"\5" + data[45:], data[:44] + b"\7" + data[45:], data[:45] + b"\0" + data[46:]
-    for owner, raw in ((TOKEN_PROGRAM, five), (TOKEN_PROGRAM, seven), (TOKEN_PROGRAM, not_initialised),
-                       (TOKEN_PROGRAM, data + b"\0"), (TOKEN_PROGRAM, b""), (TOKEN_2022, data), (STRANGER, data)):
-        first.put(fresh.usdc_mint, (owner, lamports, raw))
-        first.refused(init, Err.KEY)
-    first.put(fresh.usdc_mint, (TOKEN_PROGRAM, lamports, data))
+    fresh = World(config=False)
+    first, wallet, fees = Lab(fresh), lab.key().pubkey(), lab.twin(AMM_CONFIG)
+    first.put(wallet, lab.state(wallet))
+    first.put(fees, lab.state(fees))
+    both = ((lab, pad.set_config(admin, wallet, fees, w.terms)), (first, fresh.pad.init_config(fresh.admin.pubkey(), wallet, fees)))
+    _, lamports, data = lab.state(fees)
+    for bank, ix in both:
+        for account, wrong in ((wallet, [(owner, SOL, b"") for owner in (TOKEN_PROGRAM, RAYDIUM, STRANGER, w.pad_id, *lab.near(NOBODY))]),
+                               (fees, [(owner, lamports, data) for owner in (TOKEN_PROGRAM, NOBODY, STRANGER, *lab.near(RAYDIUM))]),
+                               (fees, [(RAYDIUM, lamports, raw) for raw in (data[:-1], data + b"\0", b"")])):
+            right = bank.state(account)
+            for state in wrong:
+                bank.put(account, state)
+                bank.refused(ix, Err.KEY)
+            bank.put(account, right)
+        bank.accepted(ix)
+        config = bank.w.config()
+        assert (config.treasury, config.amm_config, config.quote_mint) == (wallet, fees, SOL_MINT)
+        bank.undo()
+    lab.put(wallet, None)
+    lab.accepted(both[0][1])  # a wallet may be empty
+    init = both[1][1]
+    for key in other, mint, first.twin(SOL_MINT), *first.near(SOL_MINT):
+        first.refused(swap(init, 3, key), Err.KEY)
     first.accepted(init)
 
 
@@ -199,10 +238,10 @@ def test_1003_key():
 def test_1004_init():
     """Only the admin key of the build makes the config."""
     w = World(config=False)
-    eve, lab = w.user(0), Lab(w)
+    eve, lab = w.user(), Lab(w)
     for who in eve.id, *lab.near(w.admin.pubkey()):
-        lab.refused(w.pad.init_config(who, w.treasury), Err.ADMIN)
-    lab.accepted(w.pad.init_config(w.admin.pubkey(), w.treasury))
+        lab.refused(w.pad.init_config(who, w.treasury, AMM_CONFIG), Err.ADMIN)
+    lab.accepted(w.pad.init_config(w.admin.pubkey(), w.treasury, AMM_CONFIG))
 
 
 def test_1004_1006_admin():
@@ -213,7 +252,7 @@ def test_1004_1006_admin():
 
     def may_set(key: Pubkey) -> None:
         for who in old, new, other, b.ann.id, *lab.near(key):
-            for ix in pad.set_config(who, w.treasury, w.terms), pad.offer(who, config, NOBODY):
+            for ix in pad.set_config(who, w.treasury, AMM_CONFIG, w.terms), pad.offer(who, config, NOBODY):
                 lab.accepted(ix) if who == key else lab.refused(ix, Err.ADMIN)
 
     def nobody_accepts(*keys: Pubkey) -> None:
@@ -226,7 +265,7 @@ def test_1004_1006_admin():
     lab.accepted(pad.offer(old, config, new))  # the second offer replaces the first
     nobody_accepts(old, other, *lab.near(new))
     assert w.config().admin == old and w.config().pending_admin == new
-    for ix in pad.set_config(new, w.treasury, w.terms), pad.offer(new, config, other):  # not yet
+    for ix in pad.set_config(new, w.treasury, AMM_CONFIG, w.terms), pad.offer(new, config, other):  # not yet
         lab.refused(ix, Err.ADMIN)
     changes = lab.accepted(pad.accept(new, config))
     before, after = changes.pop(config)
@@ -247,14 +286,14 @@ def test_1005_1006_creator():
 
     def may_claim(user) -> None:
         for who in old, new, other:
-            for ix in pad.claim_creator(who.id, b.mint, who.usdc), pad.offer(who.id, coin, NOBODY):
+            for ix in pad.claim_creator(who.id, b.mint), pad.offer(who.id, coin, NOBODY):
                 if who is user:
                     lab.accepted(ix)
                     lab.undo()
                 else:
                     lab.refused(ix, Err.CREATOR)
         for who in lab.near(user.id):
-            lab.refused(pad.claim_creator(who, b.mint, user.usdc), Err.CREATOR)
+            lab.refused(pad.claim_creator(who, b.mint), Err.CREATOR)
 
     may_claim(old)
     for who in old, new, other:
@@ -273,24 +312,26 @@ def test_1005_1006_creator():
 
 
 def test_1007_claims():
-    """a = min(owed, vault -. 3/4 of the claim), and it must be above 0."""
+    """a = min(owed, vault -. (3/4 of the claim + aside)), and it must be above 0. Plain SOL goes to the wallet."""
     b = Bench()
     w, lab, pad, at = b.w, b.lab, b.w.pad, b.at
-    kept = b.coin.claim * 3 // 4
-    assert kept > 10**9
-    for field, ix, to in (("creator_owed", pad.claim_creator(b.ann.id, b.mint, b.ann.usdc), b.ann.usdc),
-                          ("protocol_owed", pad.claim_protocol(b.mint, w.treasury), w.treasury)):
-        for owed in 0, 1, 2, 5 * USD:
-            for vault in 0, *(kept + more for more in (-1, 0, 1, 2, 5 * USD - 1, 5 * USD, 5 * USD + 1, 10**9)):
+    claims = (("creator_owed", pad.claim_creator(b.ann.id, b.mint), b.ann.id),
+              ("protocol_owed", pad.claim_protocol(b.mint, w.treasury), w.treasury))
+    for aside, (field, ix, to) in product((0, 60 * SOL), claims):
+        lab.edit(at.coin, Coin, aside=aside)
+        kept = b.coin.claim * 3 // 4 + aside
+        assert kept > 10**9
+        for owed in 0, 1, 2, 50 * MILLI:
+            for vault in 0, *(kept + more for more in (-1, 0, 1, 2, 50 * MILLI - 1, 50 * MILLI, 50 * MILLI + 1, 10**9)):
                 lab.edit(at.coin, Coin, **{field: owed})
-                lab.set_tokens(at.usdc_vault, vault)
+                lab.set_tokens(at.sol_vault, vault)
                 a = min(owed, max(0, vault - kept))
                 if a == 0:
                     lab.refused(ix, Err.NOTHING)
                     continue
-                had, before = w.tokens(to), b.coin
-                assert lab.accepted(ix).keys() == {at.coin, at.usdc_vault, to}
-                assert w.tokens(to) == had + a and w.tokens(at.usdc_vault) == vault - a >= kept
+                had, before = w.lamports(to), b.coin
+                assert lab.accepted(ix).keys() == {at.coin, at.sol_vault, to}
+                assert w.lamports(to) == had + a and w.tokens(at.sol_vault) == vault - a >= kept
                 assert b.coin == replace(before, **{field: owed - a})
         lab.refused(ix, Err.NOTHING)  # all of it is paid
 
@@ -301,57 +342,74 @@ def test_1007_claims():
 def broken(t: ConfigTerms) -> set[str]:
     """The rules of SPEC 6.2 that these terms break."""
     rules = {
-        "sum": t.sale + t.lp + t.stock == SUPPLY, "sale": t.sale > 0, "lp": t.lp > 0, "stock": t.stock > 0,
+        "sum": t.sale + t.lp + t.out + t.stock == SUPPLY, "sale": t.sale > 0, "stock": t.stock > 0,
+        "least lp": t.lp >= 10**6, "least out": t.out >= 10**6,
         "least price": t.y0 > 0 and t.x0 * 10**10 // t.y0 >= 10**4,
         "sale below y0": t.sale < t.y0, "largest y0": t.y0 <= 10**16, "least x0": 10**6 <= t.x0, "largest x0": t.x0 <= 10**15,
-        "least fee": 10 <= t.fee_bps, "largest fee": t.fee_bps <= 500, "spread": t.spread_bps <= 200,
+        "largest fee": t.fee_bps <= 500, "spread": t.spread_bps <= 200,
         "shares of the fee": t.fee_vault_bps + t.fee_creator_bps <= 10**4,
         "least min_fee": 1 <= t.min_fee, "largest min_fee": t.min_fee <= 100_000,
         "shares of the spread": t.spread_creator_bps + t.spread_protocol_bps <= 10**4}
+    if t.fee_creator_bps <= 10**4:
+        rules["least fee"] = t.fee_bps * (10**4 - t.fee_creator_bps) >= 500_000
     if t.sale < t.y0:
         raised = t.x0 * t.sale // (t.y0 - t.sale)
         fits = raised * (t.y0 - t.sale) // (t.x0 + raised) if raised else 0
-        rules |= {"least pool": 10**6 <= fits, "largest pool": fits <= t.lp}
+        rules |= {"least pools": 10**6 <= fits, "largest pools": fits <= t.lp + t.out, "rest of the coins": 9 * (t.lp + t.out) <= 10 * fits}
     for i, (im, mm, liq, step, max_long, max_short) in enumerate(map(astuple, t.tiers)):
         five = 5 * step - (-12 * step * step // 10**4)
-        rules |= {f"{i} least step": 1 <= step, f"{i} largest step": step <= 1_000, f"{i} mm below im": mm + step <= im,
-                  f"{i} im": im <= 10**4, f"{i} five steps": five + liq - (-liq * five // 10**4) <= mm,
-                  f"{i} one step": 64 * (step - (-(10**4 + step) * (im + 20) // 10**4)) <= 75 * im,
-                  f"{i} least max_long": 1 <= max_long, f"{i} largest max_long": max_long <= 500,
-                  f"{i} least max_short": 1 <= max_short, f"{i} largest max_short": max_short <= 500}
+        rules |= {f"{i} least step": 1 <= step, f"{i} twelve steps": 12 * step <= mm,
+                  f"{i} least im": im >= 2_000, f"{i} im": im <= 10**4, f"{i} half of im": im <= 2 * mm,
+                  f"{i} three fifths of im": 5 * mm <= 3 * im, f"{i} five steps": five + liq - (-liq * five // 10**4) <= mm,
+                  f"{i} least max_long": 1 <= max_long, f"{i} largest max_long": max_long <= 300,
+                  f"{i} least max_short": 1 <= max_short, f"{i} largest max_short": max_short <= 300}
     return {rule for rule, holds in rules.items() if not holds}
 
 
 def borders():
-    """(rule, terms at its limit, terms one beyond it). Nothing else is wrong with the second."""
+    """(rule, terms at its limit, terms one beyond it). Nothing else is wrong with the second. The rule "least pools" is not among them:
+    with 10^6 coins or more for each pool it follows from "rest of the coins"."""
+    def pools(t: ConfigTerms, kept: int = 0) -> ConfigTerms:
+        """With as many coins kept as the two pools need, or `kept`. The vault gets the others."""
+        raised = t.x0 * t.sale // (t.y0 - t.sale)
+        kept = kept or raised * (t.y0 - t.sale) // (t.x0 + raised)
+        return replace(t, lp=kept // 2, out=kept - kept // 2, stock=SUPPLY - t.sale - kept)
+
     t = ConfigTerms()
-    yield "sum", t, replace(t, stock=t.stock + 1)
-    yield "sum", t, replace(t, stock=t.stock - 1)
-    yield "stock", replace(t, stock=1, lp=SUPPLY - t.sale - 1), replace(t, stock=0, lp=SUPPLY - t.sale)
-    half = replace(t, x0=2 * 10**10, y0=10**16, sale=45 * 10**13, lp=50 * 10**13, stock=5 * 10**13)
+    for name in "sale", "lp", "out", "stock":
+        yield "sum", t, replace(t, **{name: getattr(t, name) + 1})
+        yield "sum", t, replace(t, **{name: getattr(t, name) - 1})
+    for name, other in ("lp", "out"), ("out", "lp"):
+        both = t.lp + t.out
+        yield f"least {name}", replace(t, **{name: 10**6, other: both - 10**6}), replace(t, **{name: 10**6 - 1, other: both - 10**6 + 1})
+    full = replace(t, y0=11 * 10**14, out=SUPPLY - t.sale - t.lp - 1, stock=1)
+    yield "stock", full, replace(full, stock=0, out=full.out + 1)
+    half = pools(replace(t, x0=2 * 10**10, y0=10**16, sale=45 * 10**13))
     yield "largest y0", half, replace(half, y0=10**16 + 1)
-    yield "sale below y0", replace(t, y0=t.sale + 10**6 + 1), replace(t, y0=t.sale)
-    yield "least pool", replace(t, y0=t.sale + 10**6 + 1), replace(t, y0=t.sale + 10**6)
-    raised = t.x0 * t.sale // (t.y0 - t.sale)
-    fits = raised * (t.y0 - t.sale) // (t.x0 + raised)
-    rest = SUPPLY - t.sale
-    yield "largest pool", replace(t, lp=fits, stock=rest - fits), replace(t, lp=fits - 1, stock=rest - fits + 1)
-    small = replace(t, x0=10**6, y0=9 * 10**11, sale=4 * 10**11, lp=SUPPLY - t.stock - 4 * 10**11)
+    least = pools(replace(t, x0=10**9, y0=t.sale + 4 * 10**6))
+    yield "sale below y0", least, replace(least, y0=t.sale)
+    fits = pools(t).lp + pools(t).out
+    yield "largest pools", pools(t), pools(t, fits - 1)
+    yield "rest of the coins", pools(t, 10 * fits // 9), pools(t, 10 * fits // 9 + 1)
+    small = pools(replace(t, x0=10**6, y0=9 * 10**11, sale=4 * 10**11))
     yield "least x0", small, replace(small, x0=10**6 - 1)
     cheap = replace(t, x0=-(-t.y0 // 10**6))
     yield "least price", cheap, replace(cheap, x0=cheap.x0 - 1)
     for rule, name, limit, beyond in (
-            ("largest x0", "x0", 10**15, 10**15 + 1), ("least fee", "fee_bps", 10, 9),
+            ("largest x0", "x0", 10**15, 10**15 + 1), ("least fee", "fee_bps", 100, 99), ("least fee", "fee_creator_bps", 5_000, 5_001),
             ("largest fee", "fee_bps", 500, 501), ("least min_fee", "min_fee", 1, 0),
             ("largest min_fee", "min_fee", 100_000, 100_001), ("spread", "spread_bps", 200, 201),
-            ("shares of the fee", "fee_vault_bps", 7_000, 7_001), ("shares of the fee", "fee_creator_bps", 6_000, 6_001),
-            ("shares of the spread", "spread_creator_bps", 8_000, 8_001),
-            ("shares of the spread", "spread_protocol_bps", 8_000, 8_001)):
+            ("shares of the fee", "fee_vault_bps", 5_000, 5_001)):
         yield rule, replace(t, **{name: limit}), replace(t, **{name: beyond})
-    for rule, one, other in (("shares of the fee", "fee_vault_bps", "fee_creator_bps"),
-                             ("shares of the spread", "spread_creator_bps", "spread_protocol_bps")):
-        for all_of_it, nothing in (one, other), (other, one):
-            yield rule, replace(t, **{all_of_it: 10_000, nothing: 0}), replace(t, **{all_of_it: 10_001, nothing: 0})
+    dear, shared = replace(t, fee_bps=500, fee_vault_bps=4_000), replace(t, spread_creator_bps=2_000, spread_protocol_bps=2_000)
+    yield "shares of the fee", replace(dear, fee_creator_bps=6_000), replace(dear, fee_creator_bps=6_001)
+    yield "least fee", replace(dear, fee_creator_bps=9_000, fee_vault_bps=0), replace(dear, fee_creator_bps=9_001, fee_vault_bps=0)
+    for name in "spread_creator_bps", "spread_protocol_bps":
+        yield "shares of the spread", replace(shared, **{name: 8_000}), replace(shared, **{name: 8_001})
+    for rule, all_of_it, nothing in (("shares of the fee", "fee_vault_bps", "fee_creator_bps"),
+                                     ("shares of the spread", "spread_creator_bps", "spread_protocol_bps"),
+                                     ("shares of the spread", "spread_protocol_bps", "spread_creator_bps")):
+        yield rule, replace(t, **{all_of_it: 10_000, nothing: 0}), replace(t, **{all_of_it: 10_001, nothing: 0})
 
     def tier(i: int, *numbers: int) -> ConfigTerms:
         return replace(t, tiers=t.tiers[:i] + (Tier(*numbers),) + t.tiers[i + 1:])
@@ -359,37 +417,37 @@ def borders():
     for i, (im, mm, liq, step, long, short) in enumerate(map(astuple, t.tiers)):
         most = long, short
         yield f"{i} least step", tier(i, im, mm, liq, 1, *most), tier(i, im, mm, liq, 0, *most)
-        yield f"{i} one step", tier(i, 10_000, 9_000, 0, 848, *most), tier(i, 10_000, 9_000, 0, 849, *most)
-        least = {400: 3_195, 300: 2_264, 200: 1_455}[step]
-        yield f"{i} one step", tier(i, least, mm, liq, step, *most), tier(i, least - 1, mm, liq, step, *most)
-        yield f"{i} mm below im", tier(i, 5_000 + step, 5_000, liq, step, *most), tier(i, 4_999 + step, 5_000, liq, step, *most)
-        yield f"{i} im", tier(i, 10_000, mm, liq, step, *most), tier(i, 10_001, mm, liq, step, *most)
+        high = im * 3 // 5
+        yield f"{i} twelve steps", tier(i, im, high, liq, high // 12, *most), tier(i, im, high, liq, high // 12 + 1, *most)
+        yield f"{i} three fifths of im", tier(i, im, high, liq, step, *most), tier(i, im, high + 1, liq, step, *most)
+        yield f"{i} least im", tier(i, 2_000, 1_100, 100, 90, *most), tier(i, 1_999, 1_100, 100, 90, *most)
+        yield f"{i} im", tier(i, 10_000, 5_001, liq, step, *most), tier(i, 10_001, 5_001, liq, step, *most)
+        yield f"{i} half of im", tier(i, 2 * mm, mm, liq, step, *most), tier(i, 2 * mm + 1, mm, liq, step, *most)
         five = 5 * step - (-12 * step * step // 10**4)
-        least = five + liq - (-liq * five // 10**4)
-        yield f"{i} five steps", tier(i, im, least, liq, step, *most), tier(i, im, least - 1, liq, step, *most)
+        fee = (mm - five) * 10**4 // (10**4 + five)
+        yield f"{i} five steps", tier(i, im, mm, fee, step, *most), tier(i, im, mm, fee + 1, step, *most)
         margins = im, mm, liq, step
         yield f"{i} least max_long", tier(i, *margins, 1, short), tier(i, *margins, 0, short)
-        yield f"{i} largest max_long", tier(i, *margins, 500, short), tier(i, *margins, 501, short)
+        yield f"{i} largest max_long", tier(i, *margins, 300, short), tier(i, *margins, 301, short)
         yield f"{i} least max_short", tier(i, *margins, long, 1), tier(i, *margins, long, 0)
-        yield f"{i} largest max_short", tier(i, *margins, long, 500), tier(i, *margins, long, 501)
+        yield f"{i} largest max_short", tier(i, *margins, long, 300), tier(i, *margins, long, 301)
 
 
 def test_1008_terms():
-    """Every rule at its limit and one beyond, in both instructions. With terms at a limit, launch, open, buy and tend work. The
-    largest step of 1,000 has no border of its own, because an `im` of 10^4 carries only 848."""
+    """Every rule at its limit and one beyond, in both instructions. With terms at a limit, launch, open, buy and tend work."""
     w, fresh = World(), World(config=False)
-    lab, first, ann = Lab(w), Lab(fresh), w.user(10_000)
+    lab, first, ann = Lab(w), Lab(fresh), w.user(100)
     count = 0
     for rule, good, bad in borders():
         assert broken(good) == set() and broken(bad) == {rule}, (rule, broken(good), broken(bad))
-        lab.refused(w.pad.set_config(w.admin.pubkey(), w.treasury, bad), Err.PARAMS)
-        first.refused(fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury, bad), Err.PARAMS)
-        first.accepted(fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury, good))
+        lab.refused(w.pad.set_config(w.admin.pubkey(), w.treasury, AMM_CONFIG, bad), Err.PARAMS)
+        first.refused(fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury, AMM_CONFIG, bad), Err.PARAMS)
+        first.accepted(fresh.pad.init_config(fresh.admin.pubkey(), fresh.treasury, AMM_CONFIG, good))
         first.undo()
-        lab.accepted(w.pad.set_config(w.admin.pubkey(), w.treasury, good))
+        lab.accepted(w.pad.set_config(w.admin.pubkey(), w.treasury, AMM_CONFIG, good))
         assert Config.terms(w.data(w.pad.config)) == good.encode()
         mint = w.launch(ann, int(rule[0]) if rule[0].isdigit() else 1)
-        w.buy(ann, mint, USD)
+        w.buy(ann, mint, 10 * MILLI)
         w.next()
         w.tend(mint)
         count += 1
@@ -397,36 +455,37 @@ def test_1008_terms():
 
 
 def test_1008_extremes():
-    """Each of the 30 numbers alone as 0, one, 2^63 and 2^64 - 1: accepted only if no rule is broken. Then sums that wrap."""
+    """Each of the 31 numbers alone as 0, one, 2^63 and 2^64 - 1: accepted only if no rule is broken. Then sums that wrap."""
     w = World()
     lab, good, taken = Lab(w), ConfigTerms().encode(), 0
-    for i in range(30):
+    for i in range(31):
         for n in 0, 1, 2**63, MOST:
             raw = good[:8 * i] + n.to_bytes(8, "little") + good[8 * i + 8:]
-            numbers = [int.from_bytes(raw[j:j + 8], "little") for j in range(0, 240, 8)]
-            terms = ConfigTerms(*numbers[:12], tiers=tuple(Tier(*numbers[j:j + 6]) for j in (12, 18, 24)))
-            ix = with_data(w.pad.set_config(w.admin.pubkey(), w.treasury, terms), bytes([Op.SET_CONFIG]) + raw)
+            numbers = [int.from_bytes(raw[j:j + 8], "little") for j in range(0, 248, 8)]
+            terms = ConfigTerms(*numbers[:13], tiers=tuple(Tier(*numbers[j:j + 6]) for j in (13, 19, 25)))
+            ix = with_data(w.pad.set_config(w.admin.pubkey(), w.treasury, AMM_CONFIG, terms), bytes([Op.SET_CONFIG]) + raw)
             if broken(terms):
                 lab.refused(ix, Err.PARAMS)
             else:
                 lab.accepted(ix)
                 taken += 1
     def set_config(t: ConfigTerms) -> Instruction:
-        return w.pad.set_config(w.admin.pubkey(), w.treasury, t)
+        return w.pad.set_config(w.admin.pubkey(), w.treasury, AMM_CONFIG, t)
 
-    # `sale + lp + stock` is 10^15 in 64 bits, but not without them
+    # `sale + lp + out + stock` is 10^15 in 64 bits, but not without them
     t = ConfigTerms()
-    for name, other in ("lp", "stock"), ("stock", "lp"):
-        wrapped = replace(t, **{name: 2**64 - t.sale, other: SUPPLY})
-        assert (wrapped.sale + wrapped.lp + wrapped.stock) % 2**64 == SUPPLY
+    for name, other, third in permutations(("lp", "out", "stock")):
+        wrapped = replace(t, **{name: 2**64 - t.sale - getattr(t, third), other: SUPPLY})
+        assert (wrapped.sale + wrapped.lp + wrapped.out + wrapped.stock) % 2**64 == SUPPLY
         lab.refused(set_config(wrapped), Err.PARAMS)
     # SPEC 2: a result that does not fit in 64 bits fails the instruction, here `x0 + raise`, and `raise` alone
-    t = replace(t, y0=t.sale + 10**6 + 1)
-    largest = next(x0 for x0 in range(2**64 * (10**6 + 1) // t.sale, 0, -1) if x0 + x0 * t.sale // (10**6 + 1) < 2**64)
+    rest = 4 * 10**6
+    t = replace(t, y0=t.sale + rest, lp=rest // 2, out=rest // 2, stock=SUPPLY - t.sale - rest)
+    largest = next(x0 for x0 in range(2**64 * rest // t.sale, 0, -1) if x0 + x0 * t.sale // rest < 2**64)
     lab.accepted(set_config(replace(t, x0=largest)))
     for x0 in largest + 1, 10**15:
         lab.refused(set_config(replace(t, x0=x0)), "ArithmeticOverflow")
-    return f"{taken} of 120 accepted"
+    return f"{taken} of 124 accepted"
 
 
 # 1009 to 1013: launching
@@ -437,10 +496,12 @@ def test_1009_mint():
     w, lab, pad, ann = b.w, b.lab, b.w.pad, b.ann.id
     good = dict(mint_authority=ann, supply=0, decimals=6, is_initialized=True, freeze_authority=None)
 
-    def launch(owner: Pubkey = TOKEN_PROGRAM, cut: int = 82, creator: Pubkey = ann, given_up: int | None = None,
+    def launch(owner: Pubkey = TOKEN_PROGRAM, cut: int = 82, creator: Pubkey = ann, given_up: int | None = None, first: int = 7,
                **other) -> Instruction:
-        """`given_up`: where the flag of an authority is that has been given up. Token leaves the old key behind it."""
-        mint, data = w.new_key().pubkey(), bytearray(bytes(Mint(**good | other)) + bytes(100))
+        """`given_up`: where the flag of an authority is that has been given up. Token leaves the old key behind it. `first` is the first
+        byte of the mint."""
+        mint = Pubkey.from_bytes(bytes([first]) + bytes(w.new_key().pubkey())[1:])
+        data = bytearray(bytes(Mint(**good | other)) + bytes(100))
         if given_up is not None:
             data[given_up] = 0
         lab.put(mint, (owner, 10**9, bytes(data[:cut])))
@@ -448,18 +509,20 @@ def test_1009_mint():
 
     lab.accepted(launch())
     lab.accepted(launch(freeze_authority=ann, given_up=46))
-    for wrong in (dict(decimals=5), dict(decimals=7), dict(supply=1), dict(supply=SUPPLY), dict(supply=MOST),
-                  dict(is_initialized=False), dict(mint_authority=None), dict(mint_authority=b.eve.id), dict(creator=b.eve.id),
-                  dict(given_up=0), *(dict(creator=who) for who in lab.near(ann)),
+    lab.accepted(launch(first=255))
+    assert bytes(SOL_MINT)[0] == 6  # a pool on Raydium has the token with the smaller key first, and that must be SOL
+    for wrong in (dict(first=0), dict(first=5), dict(first=6), dict(decimals=5), dict(decimals=7), dict(supply=1), dict(supply=SUPPLY),
+                  dict(supply=MOST), dict(is_initialized=False), dict(mint_authority=None), dict(mint_authority=b.eve.id),
+                  dict(creator=b.eve.id), dict(given_up=0), *(dict(creator=who) for who in lab.near(ann)),
                   dict(freeze_authority=ann), dict(freeze_authority=b.eve.id), dict(freeze_authority=NOBODY), dict(cut=81),
                   dict(cut=83), dict(cut=0), dict(owner=TOKEN_2022), dict(owner=TOKEN_2022, cut=182), dict(owner=STRANGER),
                   dict(owner=w.pad_id)):
         lab.refused(launch(**wrong), Err.MINT)
     lab.refused(pad.launch(ann, b.mint), Err.MINT)  # launched already
-    lab.refused(pad.launch(ann, w.usdc_mint), Err.CALL)  # the quote mint would be there twice
+    lab.refused(pad.launch(ann, SOL_MINT), Err.CALL)  # the quote mint would be there twice
     # made by the pad for ann, launched by eve
-    lab.accepted(pad.new_mint(ann, bytes(32)))
-    mint = pad.mint_of(ann, bytes(32))
+    salt, mint = b.fresh()
+    lab.accepted(pad.new_mint(ann, salt))
     lab.refused(pad.launch(b.eve.id, mint), Err.MINT)
     lab.refused([pad.launch(ann, mint), pad.launch(ann, mint)], Err.MINT)
     lab.accepted(pad.launch(ann, mint))
@@ -469,20 +532,19 @@ def test_1009_mint():
 def test_1010_address():
     b = Bench()
     w, lab, pad = b.w, b.lab, b.w.pad
-    ann, eve, salt = b.ann.id, b.eve.id, bytes(32)
+    ann, eve, (salt, mint) = b.ann.id, b.eve.id, b.fresh()
     empty = w.new_key().pubkey()
     new_mint = pad.new_mint(ann, salt)
     for key in empty, *lab.near(new_mint.accounts[1].pubkey):
         lab.refused(swap(new_mint, 1, key), Err.ADDRESS)
-    lab.refused(with_data(new_mint, bytes([Op.NEW_MINT]) + bytes(31) + b"\1"), Err.ADDRESS)
+    lab.refused(with_data(new_mint, bytes([Op.NEW_MINT]) + salt[:31] + bytes([salt[31] ^ 1])), Err.ADDRESS)
     lab.refused(swap(new_mint, 0, eve), Err.ADDRESS)
     lab.accepted(new_mint)
     lab.refused(new_mint, Err.ADDRESS)  # it exists
 
-    mint = pad.mint_of(ann, salt)
     launch = pad.launch(ann, mint)
     for place in 3, 4, 5:
-        for key in empty, launch.accounts[3 + (place - 2) % 3].pubkey, w.places(b.mint).coin, w.places(b.mint).usdc_vault:
+        for key in empty, launch.accounts[3 + (place - 2) % 3].pubkey, w.places(b.mint).coin, w.places(b.mint).sol_vault:
             metas = [m.pubkey for m in launch.accounts]
             lab.refused(swap(launch, place, key), Err.CALL if key in metas else Err.ADDRESS)
     lab.accepted(launch)
@@ -501,9 +563,14 @@ def test_1010_address():
     lab.accepted(portfolio)
     lab.refused(portfolio, Err.ADDRESS)
 
-    lab.refused(pad.init_config(w.admin.pubkey(), w.treasury), Err.ADDRESS)  # once
+    sold_out = b.waiting()
+    for ix, place in (pad.migrate(eve, sold_out, AMM_CONFIG), 4), (pad.migrate(eve, sold_out, AMM_CONFIG), 5), (pad.collect(sold_out), 2):
+        for key in empty, w.places(b.mint).mover, w.places(b.mint).pool, *lab.near(ix.accounts[place].pubkey):
+            lab.refused(swap(ix, place, key), Err.ADDRESS)
+
+    lab.refused(pad.init_config(w.admin.pubkey(), w.treasury, AMM_CONFIG), Err.ADDRESS)  # once
     late = World(config=False)
-    first, init = Lab(late), late.pad.init_config(late.admin.pubkey(), late.treasury)
+    first, init = Lab(late), late.pad.init_config(late.admin.pubkey(), late.treasury, AMM_CONFIG)
     for place in 1, 2:
         first.refused(swap(init, place, empty), Err.ADDRESS)
     first.refused([init, init], Err.ADDRESS)
@@ -515,7 +582,7 @@ def test_rent():
     b = Bench()
     vm, portfolio = b.lab.vm, b.w.pad.open_portfolio(b.ann.id)
     vm.airdrop(b.ann.id, 2_000 * SOL)
-    for per_byte, threshold, right in ((3_480, 2.0, True), (6_960, 1.0, True), (696, 1.0, True), (10**9, 1.0, True),
+    for per_byte, threshold, right in ((3_480, 2.0, True), (6_960, 1.0, True), (2_575, 1.0, True), (10**9, 1.0, True),
                                        (10**9 + 1, 1.0, False), (3_480, 1.5, False), (3_480, 0.0, False)):
         vm.set_rent(Rent(per_byte, threshold, 0))
         if right:
@@ -529,8 +596,8 @@ def test_rent():
 def test_1011_tier():
     b = Bench()
     w, lab, pad = b.w, b.lab, b.w.pad
-    lab.accepted(pad.new_mint(b.ann.id, bytes(32)))
-    mint = pad.mint_of(b.ann.id, bytes(32))
+    salt, mint = b.fresh()
+    lab.accepted(pad.new_mint(b.ann.id, salt))
     for tier in 3, 4, 128, 255:
         lab.refused(pad.launch(b.ann.id, mint, tier), Err.TIER)
     for tier in 0, 1, 2:
@@ -546,10 +613,10 @@ def test_1012_program():
     for lab, ix in all_instructions():
         lab.accepted(ix)
         lab.undo()
-        for place in [i for i, m in enumerate(ix.accounts) if m.pubkey in (lab.w.core_id, TOKEN_PROGRAM, NOBODY)]:
+        for place in [i for i, m in enumerate(ix.accounts) if m.pubkey in (lab.w.core_id, TOKEN_PROGRAM, NOBODY, RAYDIUM)]:
             if ix.data[0] == Op.TEND and place == 8:
                 continue  # Token is only for Core here, which refuses another one: test_accounts.py
-            for key in STRANGER, TOKEN_2022, lab.w.pad_id, lab.payer.pubkey(), *lab.near(ix.accounts[place].pubkey):
+            for key in STRANGER, TOKEN_2022, lab.w.pad_id, lab.key().pubkey(), *lab.near(ix.accounts[place].pubkey):
                 lab.refused(swap(ix, place, key), Err.PROGRAM)
                 count += 1
     return f"{count} wrong programs"
@@ -562,9 +629,74 @@ def test_1013_signer():
             if meta.is_signer:
                 lab.refused(swap(ix, place, signs=False), Err.SIGNER)
                 count += 1
-    assert count == 11  # all but tend and claim_protocol
+    assert count == 11  # all but tend, claim_protocol, migrate, collect and keep
     b = Bench()
     b.lab.refused(swap(b.w.pad.offer(b.w.admin.pubkey(), b.w.pad.config, b.eve.id), 0, signs=False), Err.SIGNER)
+
+
+# 1014, 1015 and what else can stop the money that waits for Raydium
+
+
+def test_1014_1015_waiting():
+    """`migrate` and `keep` want something that waits, and `keep` wants it to have waited for 2,800,000 slots, and 50 slots after each
+    part."""
+    b = Bench()
+    w, lab, pad = b.w, b.lab, b.w.pad
+    mint = b.waiting()
+    coin, both = w.places(mint).coin, [pad.migrate(b.eve.id, mint, AMM_CONFIG), pad.keep(mint)]
+    for ended, error in (w.slot, Err.EARLY), (w.slot - PATIENCE + 1, Err.EARLY), (w.slot - PATIENCE, None), (0, None):
+        lab.edit(coin, Coin, ended=ended)
+        if error:
+            lab.refused(both[1], error)
+            continue
+        start = lab.bank()
+        for aside, out in (w.coin(mint).aside, w.coin(mint).out), (SOL, 10**9), (SOL, 10**14), (10**7, 10**11), (1, 1):
+            lab.edit(coin, Coin, aside=aside, out=out, ended=ended)
+            before = w.coin(mint)
+            part = min(aside, before.x // PART, before.y // PART * aside // out)
+            coins = out * part // aside
+            assert lab.accepted(both[1]).keys() == {coin}
+            assert w.coin(mint) == replace(before, x=before.x + part, y=before.y + coins, aside=aside - part, out=out - coins,
+                                           ended=w.slot - PATIENCE + PAUSE)
+            if part == aside:
+                for ix in both:
+                    lab.refused(ix, Err.MOVED)
+                continue
+            lab.refused(both[1], Err.EARLY)
+            lab.edit(coin, Coin, ended=w.slot - PATIENCE + 1)  # one slot less than the pause
+            lab.refused(both[1], Err.EARLY)
+        lab.restore(start)
+    for ix in pad.migrate(b.eve.id, b.mint, AMM_CONFIG), pad.keep(b.mint):  # the sale goes on
+        lab.refused(ix, Err.MOVED)
+    if w.has_raydium:
+        lab.accepted(both[0])
+        for ix in both:
+            lab.refused(ix, Err.MOVED)
+
+
+def test_move_borders():
+    """What waits must be in the vault (1022), Raydium may ask for 1 SOL (1008), and what waits must be more than the cost (1020)."""
+    b = Bench()
+    w, lab = b.w, b.lab
+    mint, asked = b.waiting(), AmmConfig.decode(w.data(AMM_CONFIG)).new_pool
+    at, ix = w.places(mint), w.pad.migrate(b.eve.id, mint, AMM_CONFIG)
+    cost = asked + rent(POOL_BYTES + 5 * 128) + FIRST_MONEY
+    price = AmmConfig.__dataclass_fields__["new_pool"].metadata["offset"]
+
+    def border(error: Err, good: Callable[[], None], bad: Callable[[], None]) -> None:
+        start = lab.bank()
+        bad()
+        lab.refused(ix, error)
+        good()
+        if w.has_raydium:
+            lab.accepted(ix)
+        lab.restore(start)
+
+    aside = w.coin(mint).aside
+    border(Err.CASH, lambda: lab.set_tokens(at.sol_vault, aside), lambda: lab.set_tokens(at.sol_vault, aside - 1))
+    border(Err.PARAMS, lambda: lab.poke(AMM_CONFIG, price, pack("<Q", SOL)), lambda: lab.poke(AMM_CONFIG, price, pack("<Q", SOL + 1)))
+    border(Err.SMALL, lambda: lab.edit(at.coin, Coin, aside=cost + 10_000), lambda: lab.edit(at.coin, Coin, aside=cost))
+    return f"a move costs {cost / SOL:.5f} SOL"
 
 
 # 1020 to 1022: spot trades
@@ -581,11 +713,11 @@ def test_1020_1021_buy():
     for amount in 1, 2, 10_000, 1_000_000, 1_000_001, 123_456_789:
         coin = b.coin
         out = coin.y * amount // (coin.x + amount)
-        had, paid = w.tokens(b.eve.coins[b.mint]), w.tokens(b.eve.usdc)
+        had, paid = w.tokens(b.eve.coins[b.mint]), w.sol(b.eve)
         for least in out + 1, MOST:
             lab.refused(b.buy(amount, least), Err.SLIPPAGE)
         lab.accepted(b.buy(amount, out))
-        assert w.tokens(b.eve.coins[b.mint]) == had + out and w.tokens(b.eve.usdc) == paid - amount - fee_on(coin, amount)
+        assert w.tokens(b.eve.coins[b.mint]) == had + out and w.sol(b.eve) == paid - amount - fee_on(coin, amount)
     # a pool whose coins cost more than two units of money each: the smallest buys bring nothing
     start = lab.bank()
     lab.edit(b.at.coin, Coin, status=2, x=2 * 10**12, y=10**12, x0=0, y_end=0, lp=0)
@@ -596,8 +728,8 @@ def test_1020_1021_buy():
     # the last buy of the sale: `least` is compared with the coins that are left
     coin = b.coin
     left = coin.y - coin.y_end
-    lab.refused(b.buy(12_000 * USD, left + 1), Err.SLIPPAGE)
-    lab.accepted(b.buy(12_000 * USD, left))
+    lab.refused(b.buy(120 * SOL, left + 1), Err.SLIPPAGE)
+    lab.accepted(b.buy(120 * SOL, left))
     assert b.coin.status == 2
 
 
@@ -613,9 +745,9 @@ def test_1020_1021_sell():
     assert gross(least - 1) == coin.min_fee
     lab.refused(b.sell(least - 1), Err.SMALL)
     lab.refused(b.sell(least, 2), Err.SLIPPAGE)
-    had = w.tokens(b.eve.usdc)
+    had = w.sol(b.eve)
     lab.accepted(b.sell(least, 1))
-    assert w.tokens(b.eve.usdc) == had + 1
+    assert w.sol(b.eve) == had + 1
     lab.undo()
     for amount in least, 10**12, w.tokens(b.eve.coins[b.mint]):
         paid = gross(amount) - fee_on(coin, gross(amount))
@@ -626,65 +758,64 @@ def test_1020_1021_sell():
 
 
 def test_1020_1021_extra():
-    """A sale that crashes the price while users are net long pays what the longs may cost the vault, but for 10 bps of x."""
+    """A sale that crashes the price while users are net long pays what the longs may cost the vault, but for 3 bps of x."""
     b = Bench()
     lab, w = b.lab, b.w
-    w.deposit(b.bob, 1_000 * USD)
+    w.deposit(b.bob, 10 * SOL)
     lab.accepted([w.pad.tend(b.mint), w.trade_ix(b.bob, b.mint, True, MOST)])
     b.follow()
-    coin, free = b.coin, b.coin.x * 10 // 10**4
-    assert coin.net_long > 0 and coin.mark == w.market(b.mint).markPrice
+    coin, free = b.coin, b.coin.x * 3 // 10**4
+    assert coin.net_long > 0 and coin.mark == w.market(b.mint).markPrice == coin.exit()
 
     def cost(amount: int) -> tuple[int, int, int]:
         """gross, fee, extra"""
         gross = coin.x * amount // (coin.y + amount)
-        after = (coin.x - gross) * 10**10 // (coin.y + amount)
+        after = coin.exit(coin.x - gross, coin.y + amount)
         return gross, fee_on(coin, gross), max(0, -(-coin.net_long * max(0, coin.mark - after) // 10**6) - free)
 
     have = w.tokens(b.ann.coins[b.mint])
     lab.accepted(w.pad.tend(b.mint, 1))  # the money for the largest sale
-    sizes = [n for n in (have * k // 40 for k in range(1, 41)) if cost(n)[2]][:12]
-    assert sizes and cost(have // 40)[2] == 0
-    for amount in have // 40, *sizes:
+    sizes = [n for n in (have * k // 80 for k in range(1, 81)) if cost(n)[2]][:12]
+    assert sizes and cost(have // 80)[2] == 0
+    for amount in have // 80, *sizes:
         gross, fee, extra = cost(amount)
         paid = gross - fee - extra
-        sale = [w.pad.sell(b.ann.id, b.mint, b.ann.usdc, b.ann.coins[b.mint], amount, least) for least in (paid + 1, paid)]
+        sale = [w.pad.sell(b.ann.id, b.mint, b.ann.coins[b.mint], amount, least) for least in (paid + 1, paid)]
         lab.refused(sale[0], Err.SLIPPAGE)
-        had = w.tokens(b.ann.usdc)
+        had = w.sol(b.ann)
         lab.before = lab.bank()
         reply = lab.send(sale[1])
-        assert reply.error is None and w.tokens(b.ann.usdc) == had + paid
+        assert reply.error is None and w.sol(b.ann) == had + paid
         assert [e[1] for e in reply.events if e[0] == Event.EXTRA] == [extra] * (extra > 0)
         assert (b.coin.creator_owed + b.coin.protocol_owed) - (coin.creator_owed + coin.protocol_owed) <= fee
         lab.undo()
     # the same sale in parts, with `tend` between them until the mark has followed, costs nothing extra
     for _ in range(8):
-        gross, fee, extra = cost(have // 40)
+        gross, fee, extra = cost(have // 80)
         assert extra == 0
-        lab.accepted(w.pad.sell(b.ann.id, b.mint, b.ann.usdc, b.ann.coins[b.mint], have // 40, gross - fee))
+        lab.accepted(w.pad.sell(b.ann.id, b.mint, b.ann.coins[b.mint], have // 80, gross - fee))
         lab.accepted(w.refresh_ix(b.bob))
         b.follow()
         lab.accepted(w.pad.tend(b.mint, 1))
-        coin, free = b.coin, b.coin.x * 10 // 10**4
+        coin, free = b.coin, b.coin.x * 3 // 10**4
 
     # 1020 also if the fee and the extra are more than the coins bring: the mark is far above the curve
     b = Bench()
     lab, w = b.lab, b.w
-    w.deposit(b.bob, 1_000 * USD)
+    w.deposit(b.bob, 10 * SOL)
     lab.accepted([w.pad.tend(b.mint), w.trade_ix(b.bob, b.mint, True, MOST)])
     coin, amount = b.coin, 10**13
     gross = coin.x * amount // (coin.y + amount)
-    after = (coin.x - gross) * 10**10 // (coin.y + amount)
-    before, free = coin.x * 10**10 // coin.y, coin.x * 10 // 10**4
+    many = coin.net_long * 10_000  # a coin account that knows ten thousand times the longs
+    lab.edit(b.at.coin, Coin, net_long=many)
+    coin = b.coin
+    before, after, free = coin.exit(), coin.exit(coin.x - gross, coin.y + amount), coin.x * 3 // 10**4
 
     def extra_at(mark: int) -> int:
         def exposure(price: int) -> int:
             return -(-coin.net_long * max(0, mark - price) // 10**6)
         return max(0, exposure(after) - max(exposure(before), free))
 
-    many = coin.net_long * 1_000  # a coin account that knows a thousand times the longs
-    lab.edit(b.at.coin, Coin, net_long=many)
-    coin = b.coin
     low, high = after, before * 2
     assert gross - fee_on(coin, gross) - extra_at(high) <= 0 < gross - fee_on(coin, gross) - extra_at(low)
     while high - low > 1:
@@ -698,52 +829,103 @@ def test_1020_1021_extra():
     lab.accepted(b.sell(amount, gross - fee_on(coin, gross) - extra_at(low)))
 
 
+def test_1020_1021_kept():
+    """A buy that pushes the price away from the mark while users are net short leaves coins to the vault, for what the shorts may cost it,
+    but for 3 bps of x. So does the last buy of the sale. `least` is compared with what the buyer gets."""
+    b = Bench()
+    lab, w = b.lab, b.w
+    w.deposit(b.bob, 10 * SOL)
+    lab.accepted([w.pad.tend(b.mint), w.trade_ix(b.bob, b.mint, False, MOST)])
+    b.follow()
+    coin, seen = b.coin, set()
+    assert coin.net_short > 0 and coin.mark == w.market(b.mint).markPrice == coin.exit()
+    sizes = [n for n in range(50 * MILLI, 20 * SOL, 50 * MILLI) if coin.bought(n)[2]][:12]
+    for amount in MILLI, sizes[0] - 50 * MILLI, *sizes, 30 * SOL, 59 * SOL, 100 * SOL:
+        used, gets, kept = coin.bought(amount)
+        had, paid = w.tokens(b.eve.coins[b.mint]), w.sol(b.eve)
+        lab.refused(b.buy(amount, gets + 1), Err.SLIPPAGE)
+        lab.before = lab.bank()
+        reply = lab.send(b.buy(amount, gets))
+        assert reply.error is None and w.tokens(b.eve.coins[b.mint]) == had + gets and w.sol(b.eve) == paid - used - fee_on(coin, used)
+        assert [e[1:3] for e in reply.events if e[0] == Event.EXTRA] == [(0, kept)] * (kept > 0)
+        new = b.coin
+        assert new.others == coin.others + gets and (new.status == 2) == (amount == 100 * SOL)
+        assert new.stock == coin.stock + kept or new.status == 2
+        seen.add((kept > 0, new.status))
+        lab.undo()
+    assert seen == {(False, 1), (True, 1), (True, 2)}
+
+    # the same coins in parts, with `tend` between them until the mark has followed: nothing stays with the vault
+    for _ in range(8):
+        used, gets, kept = b.coin.bought(MILLI)
+        assert kept == 0
+        lab.accepted(b.buy(MILLI, gets))
+        lab.accepted(w.refresh_ix(b.bob))
+        b.follow()
+
+    # 1020 if nothing is left for the buyer: in a small pool, with a coin account that knows shorts of half of its coins
+    lab.edit(b.at.coin, Coin, status=2, x=4 * 10**10, y=2 * 10**10, x0=0, y_end=0, lp=0, net_short=10**6, mark=4 * 10**10)
+    low, high = 10**6, 10**8
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if b.coin.bought(middle)[1] > 0 else (low, middle)
+    near = {b.coin.bought(amount)[1]: amount for amount in range(low - 200, low + 200)}
+    for amount in near[0], near[-1], 10**8:
+        lab.refused(b.buy(amount), Err.SMALL)
+    lab.accepted(b.buy(near[1], 1))
+
+
 def test_1022_cash():
-    """The vault has exactly the price of the sale, or one unit less. Then the same in a real story: money is in Core, and
-    `tend` with back = 1 brings it back."""
+    """The vault has exactly the price of the sale besides what waits for Raydium, or one unit less. Then the same in a real story: money
+    is in Core, and `tend` with back = 1 brings it back."""
     b = Bench()
     w, lab, coin, amount = b.w, b.lab, b.coin, 10**13
     gross = coin.x * amount // (coin.y + amount)
-    paid, vault = gross - fee_on(coin, gross), w.tokens(b.at.usdc_vault)
-    for there in 0, 1, paid - 1:
-        lab.set_tokens(b.at.usdc_vault, there)
-        lab.refused(b.sell(amount), Err.CASH)
-    lab.set_tokens(b.at.usdc_vault, paid)
-    lab.accepted(b.sell(amount))
-    assert w.tokens(b.at.usdc_vault) == 0
-    lab.undo()
-    lab.set_tokens(b.at.usdc_vault, vault)
+    paid, vault = gross - fee_on(coin, gross), w.tokens(b.at.sol_vault)
+    for aside in 0, 60 * SOL:
+        lab.edit(b.at.coin, Coin, aside=aside)
+        for there in {0, 1, paid, max(aside - 1, 0), aside, aside + paid - 1} - {aside + paid}:
+            lab.set_tokens(b.at.sol_vault, there)
+            lab.refused(b.sell(amount), Err.CASH)
+        lab.set_tokens(b.at.sol_vault, aside + paid)
+        lab.accepted(b.sell(amount))
+        assert w.tokens(b.at.sol_vault) == aside
+        lab.undo()
+    lab.edit(b.at.coin, Coin, aside=0)
+    lab.set_tokens(b.at.sol_vault, vault)
 
     w = World()
-    ann = w.user(5_000)
+    ann = w.user(50)
     mint, lab = w.launch(ann), Lab(w)
-    w.buy(ann, mint, 2_000 * USD)
-    w.next()
-    w.tend(mint)
+    w.buy(ann, mint, SOL)
+    follow(w, mint)
     everything = w.tokens(ann.coins[mint])
     out = w.maker(mint).money + w.market(mint).money
     w.sell(ann, mint, everything, fails=Err.CASH)
     w.tend(mint, back=1)
     w.sell(ann, mint, everything)
-    return f"{out / USD:.2f} dollars were in Core"
+    return f"{out / SOL:.4f} SOL were in Core"
 
 
 def test_1022_last_sale():
     """SPEC 8: 1022 in a total exit lasts until `tend` brings the money back. Here one user buys, and the market's buffer is filled. Then
     the same after a long has come and gone."""
     stuck = []
-    for amount in 5, 10, 20, 50, 74, 75, 100:
+    for amount in 40, 50, 100, 200, 500, 1_000:
         w = World()
-        bob = w.user(1_000)
+        bob = w.user(10)
         mint = w.launch(bob)
-        w.buy(bob, mint, amount * USD)
+        w.buy(bob, mint, amount * MILLI)
         w.next()
         w.tend(mint)
         assert w.market(mint).bankruptcyBuffer > 0
         w.tend(mint, back=1)
-        if amount > 5:  # after 5 dollars the vault cannot take a position yet
-            w.deposit(bob, 100 * USD)
-            w.send([w.pad.tend(mint), w.trade_ix(bob, mint, True, MOST)], [bob.key])
+        w.deposit(bob, SOL)
+        order = [w.pad.tend(mint), w.trade_ix(bob, mint, True, MOST)]
+        if amount == 40:
+            w.send(order, [bob.key], Err.LIMIT)  # all that the vault may pay into Core is in the market's buffer
+        else:
+            w.send(order, [bob.key])
             assert w.position(bob, mint) > 0
             w.next()
             w.tend(mint)
@@ -752,10 +934,10 @@ def test_1022_last_sale():
         coin, have = w.coin(mint), w.tokens(bob.coins[mint])
         gross = coin.x * have // (coin.y + have)
         paid = gross - fee_on(coin, gross)
-        missing = paid - w.tokens(w.places(mint).usdc_vault)
+        missing = paid - w.tokens(w.places(mint).sol_vault)
         w.sell(bob, mint, have, fails=Err.CASH if missing > 0 else None)
         if missing > 0:
-            stuck.append(f"{missing / USD:.2f} of {paid / USD:.2f} dollars")
+            stuck.append(f"{missing / SOL:.5f} of {paid / SOL:.5f} SOL")
     assert not stuck, "missing for the last sale: " + ", ".join(stuck)
 
 
@@ -768,7 +950,7 @@ def test_huge_amounts():
     lab.accepted(b.buy(MOST - coin.x))  # takes the coins that are left, and only what they cost
     assert b.coin.status == 2
     lab.refused(b.buy(MOST - b.coin.x), "ArithmeticOverflow")  # the amount and its fee
-    lab.refused(b.buy(2**63), 1)  # Token: not enough money
+    lab.refused(b.buy(2**63), 1)  # System: not enough money
     lab.undo()
     lab.refused(b.sell(MOST), "ArithmeticOverflow")
     lab.refused(b.sell(MOST - b.coin.y + 1), "ArithmeticOverflow")
@@ -780,7 +962,7 @@ def test_huge_amounts():
         lab.undo()
 
 
-# 1030 to 1035: the matcher
+# 1030 to 1036: the matcher
 
 
 def request(b: Bench, buys: bool, quantity: int, count: int | None = None, **other) -> bytes:
@@ -819,7 +1001,7 @@ def one_order(buys: bool, quantity: int, reduce: int = 0) -> bytes:
     return pack("<BBQQ", reduce, buys, quantity, 10**12 if buys else 1)
 
 
-def test_1030_1035_lying_core():
+def test_1030_1036_lying_core():
     b = Bench()
     lab, at, w = b.lab, b.at, b.w
     lab.accepted([w.pad.tend(b.mint), b.order(True, 100_000)])  # so that the vault has a position
@@ -873,11 +1055,29 @@ def test_1030_1035_lying_core():
                 dict(makerSide=Side.FLAT), dict(makerSide=Side.FLAT, makerContracts=0)):
         lab.refused(core.ix(request(b, True, 50_000, **lie), row), Err.STALE)
 
+    # 1036: a new position while the mark is more than four steps on the wrong side of the exit price, to the last unit
+    coin, sale = b.coin, one_order(False, 50_000)
+    exit, far = coin.exit(), 10**4 + 4 * coin.step
+    most, least = exit * far // 10**4, -(-exit * 10**4 // far)
+    for buys, mark, past in (True, most, 1), (False, least, -1):
+        lab.accepted(core.ix(request(b, buys, 50_000, mark=mark), one_order(buys, 50_000)))
+        lab.undo()
+        lab.refused(core.ix(request(b, buys, 50_000, mark=mark + past), one_order(buys, 50_000)), Err.FAR)
+    for buys, mark in (True, exit * 3), (False, exit // 3):  # never for an order that reduces
+        lab.refused(core.ix(request(b, buys, 50_000, mark=mark), one_order(buys, 50_000)), Err.FAR)
+        lab.accepted(core.ix(request(b, buys, 50_000, mark=mark), one_order(buys, 50_000, 1)))
+        lab.undo()
+
     # 1035: no quantity, or a price that would be 0
     lab.refused(core.ix(request(b, True, 0), row), Err.LIMIT)
-    sale = one_order(False, 50_000)
-    lab.refused(core.ix(request(b, False, 50_000, mark=1), sale), Err.LIMIT)  # floor(1 * 0.995) = 0
-    lab.accepted(core.ix(request(b, False, 50_000, mark=2), sale))
+    for x, price in (coin.y // 10**10, 1), (coin.y * 2 // 10**10 + 1, 2):
+        lab.edit(at.coin, Coin, x=x)
+        assert b.price == price
+        cheap = core.ix(request(b, False, 50_000, mark=price), sale)
+        if price == 1:
+            lab.refused(cheap, Err.LIMIT)  # floor(1 * 0.995) = 0
+        else:
+            lab.accepted(cheap)
 
 
 def test_1031_caller():
@@ -929,7 +1129,7 @@ def test_1033_price():
     b = Bench()
     w, lab = b.w, b.lab
     mint = w.launch(b.ann)
-    w.buy(b.ann, mint, 1_000 * USD)
+    w.buy(b.ann, mint, 10 * SOL)
     w.next()
     fresh = w.trade_ix(b.eve, mint, True, 1_000)
     lab.refused(fresh, Err.PRICE)
@@ -975,14 +1175,14 @@ def test_1034_stale():
 
     b = Bench()
     w, lab = b.w, b.lab
-    w.long(b.eve, b.mint, 2_000_000)
-    ruin(b, 3_000_000)
-    assert b.coin.net_long == 500_000_000
-    lab.refused(b.order(True, 1_000), "InvalidAccountData")  # Core wants the vault's portfolio settled, and anybody may do that
+    w.long(b.eve, b.mint, 500_000)
+    ruin(b, 750_000)
+    assert b.coin.net_long == 125_000_000
+    lab.refused(b.order(False, 1_000), "InvalidAccountData")  # Core wants the vault's portfolio settled, and anybody may do that
     lab.accepted(w.core.refresh(b.at.maker, [b.at.market]))
-    lab.refused(b.order(True, 1_000), Err.STALE)
-    lab.accepted([w.pad.tend(b.mint), b.order(True, 1_000)])
-    assert b.coin.net_long == 200_001_000
+    lab.refused(b.order(False, 1_000), Err.STALE)
+    lab.accepted([w.pad.tend(b.mint), b.order(False, 1_000)])
+    assert b.coin.net_long == 49_999_000
 
 
 def test_1034_dead_leg():
@@ -990,12 +1190,15 @@ def test_1034_dead_leg():
     it (Core op 13), and the next trade works."""
     b = Bench()
     w, lab = b.w, b.lab
-    ruin(b, 5_000_000)
-    lab.accepted(w.pad.tend(b.mint))
+    ruin(b, 1_250_000)
     leg = w.maker(b.mint).in_market(b.at.market)
-    assert b.coin.net_long == b.coin.longs == w.market(b.mint).oiLong == 0
-    after_tend = lab.send(w.pad.tend(b.mint), b.order(True, 1_000)).error
-    assert after_tend is None, f"{after_tend} behind a tend: the vault has side {leg.side}, {leg.rawBasis:,} units, no contract"
+    assert leg.rawBasis > 0 and w.market(b.mint).oiLong == 0
+    lab.accepted(w.pad.tend(b.mint))
+    assert b.coin.net_long == b.coin.longs == 0 and w.maker(b.mint).in_market(b.at.market) is None
+    w.next()
+    for buys in True, False:  # nobody holds anything, so the mark is at the curve at once
+        lab.accepted([w.pad.tend(b.mint), b.order(buys, 1_000)])
+        lab.undo()
 
 
 def test_1035_limit():
@@ -1006,14 +1209,13 @@ def test_1035_limit():
 
     def limit(buys: bool) -> int:
         """SPEC 7: the most contracts of all users on this side."""
-        c, money = b.coin, w.maker(b.mint).money
-        means = min(money * 10**4 // (c.im + 20), 10**13) * 10**6 // w.market(b.mint).markPrice if money >= 100_000 else 0
+        c, money, mark = b.coin, w.maker(b.mint).money, w.market(b.mint).markPrice
+        means = min(money * 10**4 // (c.im + 20), 10**13) * 10**6 // mark if money >= LEAST_MARGIN else 0
         if means < (c.shorts if buys else c.longs):
             means = 0
-        base = c.y - c.y_end + c.lp
         if buys:
-            return min(base * c.max_long // 10**8, means)
-        return min(base * c.max_short // 10**8, means, max(0, c.stock - c.longs * 10**4) // 20_000 + c.shorts // 2)
+            return min(c.base(mark) * c.max_long // 10**8, means)
+        return min(c.base(mark) * c.max_short // 10**8, means, max(0, c.stock - c.longs * 10**4) // 20_000 + c.shorts // 2)
 
     for buys, field in (True, "longs"), (False, "shorts"):
         lab.accepted(w.pad.tend(b.mint))
@@ -1062,7 +1264,7 @@ def test_1035_other_side():
     lab.accepted(w.pad.tend(b.mint))
     coin, mark = b.coin, w.market(b.mint).markPrice
     worth = (10_000_000 * mark + 999_999) // 10**6
-    whole, least = (max(100_000, (worth * (rate + 20) + 9_999) // 10**4) for rate in (coin.im, coin.mm))
+    whole, least = (max(LEAST_MARGIN, (worth * (rate + 20) + 9_999) // 10**4) for rate in (coin.im, coin.mm))
     assert w.maker(b.mint).money > whole and coin.must(mark) == least
     for money, room in (whole + 1, True), (whole - 1, False), (least, False):
         lab.edit(maker, Portfolio, capital=money - w.maker(b.mint).totalLockedMm)
@@ -1075,6 +1277,63 @@ def test_1035_other_side():
                 lab.refused(b.order(buys, 10_000), Err.LIMIT)
         lab.accepted(b.order(False, 10_000_000, reduce=True))
         lab.undo()
+
+
+def price(c: Coin, mark: int, buys: bool, contracts: int) -> int:
+    """SPEC 7: the price of an order that gets all it asks for."""
+    coins, exit, band = contracts * 10**4, c.exit(), c.im - c.mm
+    if buys:
+        average = -(-c.x * 10**10 // (c.y - coins))
+        fair = max(average, -(-average * mark // exit), -(-mark * (10**4 - band) // 10**4))
+        return -(-fair * (10**4 + c.spread_bps) // 10**4)
+    average = c.x * 10**10 // (c.y + coins)
+    fair = min(average, average * mark // exit, mark * (10**4 + band) // 10**4)
+    return fair * (10**4 - c.spread_bps) // 10**4
+
+
+def test_1036_far():
+    """The curve jumps, the mark follows in steps. Until it is within four steps of the exit price nobody gets a new position on the side
+    that would win from the rest of the way. The other side opens, and everybody can close."""
+    b = Bench()
+    w, lab, notes = b.w, b.lab, []
+    w.deposit(b.bob, 10 * SOL)
+    for user in b.bob, b.eve:
+        w.trade(user, b.mint, 250_000 if user is b.bob else -250_000)
+    for falls in True, False:
+        b.follow()
+        if falls:
+            w.sell(b.ann, b.mint, w.tokens(b.ann.coins[b.mint]) // 2)
+        else:
+            w.buy(b.ann, b.mint, b.coin.x // 2)
+        prices = {"new": 0, "close": 0}
+        while True:
+            coin, mark = b.coin, w.market(b.mint).markPrice
+            worse, better = (mark, coin.exit()) if falls else (coin.exit(), mark)
+            far = worse > better * (10**4 + 4 * coin.step) // 10**4
+            # eve is short and bob is long with the same number, so that a close of either is a new position for the vault
+            for buys, ix, new in ((True, b.order(True, 10_000), True), (False, b.order(False, 10_000), True),
+                                  (True, b.order(True, 10_000, reduce=True), False),
+                                  (False, w.trade_ix(b.bob, b.mint, False, 10_000, reduce=True), False)):
+                away = abs(price(coin, mark, buys, 10_000) - mark) * 10**4 > mark * (coin.im - coin.mm)
+                if new and far and buys == falls:
+                    lab.refused(ix, Err.FAR)
+                    prices["new"] += 1
+                elif away:
+                    lab.refused(ix, Core.EXEC_PRICE_CLAMP)
+                    assert buys != falls
+                    prices["close"] += not new
+                else:
+                    lab.accepted(ix)
+                    assert b.coin.answer_price == price(coin, mark, buys, 10_000)
+                    lab.undo()
+            if not far:
+                break
+            collect(w, b.mint)
+            w.next(4)
+            w.tend(b.mint)
+        assert prices["new"] > 1
+        notes.append(f"{prices['new']} prices after a {'fall' if falls else 'rise'}, a close for {prices['close']}")
+    return "a new position refused for " + ", ".join(notes)
 
 
 def test_reduce_flag():

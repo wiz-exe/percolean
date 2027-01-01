@@ -71,6 +71,7 @@ export function PictureField({ plate, url, onPicture, disabled, missing }: {
     return () => window.removeEventListener("paste", paste);
   }, [take, disabled]);
 
+  const look = `${url ? "" : "hover:bg-pale/45"} ${missing ? "text-down" : ""}`;
   return (
     <div>
       <input
@@ -102,7 +103,7 @@ export function PictureField({ plate, url, onPicture, disabled, missing }: {
             disabled={disabled}
             onClick={() => input.current?.click()}
             aria-label={url ? "Change the picture" : "Add a picture"}
-            className={`absolute inset-0 rounded-full font-sans text-[1.0625rem] font-semibold leading-tight transition-colors ${url ? "" : "hover:bg-pale/45"} ${missing ? "text-down" : ""}`}
+            className={`absolute inset-0 rounded-full font-sans text-[1.0625rem] font-semibold leading-tight transition-colors ${look}`}
           >
             {!url && (
               <>

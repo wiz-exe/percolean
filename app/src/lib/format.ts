@@ -1,36 +1,17 @@
-/// Numbers as text (docs/SITE.md, "Numbers"). Money is USDC in base units of 10^-6 dollars, coins are base units of 10^-6
-/// coins, a price is USDC base units for one contract of 10,000 coins, so `price / 10^10` dollars for one coin and
-/// `price * 100,000` base units for all coins. Every amount stays a bigint until here.
+/// Numbers as text (docs/SITE.md, "Numbers"). Money is SOL in lamports of 10^-9 SOL, coins are base units of 10^-6 coins, and a price is
+/// lamports for one contract of 10,000 coins, so `price * 100,000` lamports for all coins. Every amount stays a bigint until here.
 
+const SOL = 1_000_000_000n;
 const UNIT = 1_000_000n;
-/// USDC base units that all coins are worth at a price of 1.
-export const VALUE_PER_PRICE = 100_000n;
+/// Lamports that all coins are worth at a price of 1.
+const VALUE_PER_PRICE = 100_000n;
 
 export const valueOf = (price: bigint): bigint => price * VALUE_PER_PRICE;
 
-function abs(n: bigint): bigint {
-  return n < 0n ? -n : n;
-}
+const abs = (n: bigint): bigint => (n < 0n ? -n : n);
 
 function grouped(whole: bigint): string {
   return whole.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-}
-
-/// `1,234.50`, rounded towards zero.
-function twoDecimals(n: bigint): string {
-  const cents = abs(n) / 10_000n;
-  return `${grouped(cents / 100n)}.${(cents % 100n).toString().padStart(2, "0")}`;
-}
-
-/// Exact money of the user: `$1,234.50`, `-$3.10`, `<$0.01`.
-export function dollars(n: bigint): string {
-  if (n !== 0n && abs(n) < 10_000n) return n < 0n ? "-<$0.01" : "<$0.01";
-  return `${n < 0n ? "-" : ""}$${twoDecimals(n)}`;
-}
-
-/// A gain or a loss, always with its sign: `+$12.40`.
-export function signedDollars(n: bigint): string {
-  return n > 0n ? `+${dollars(n)}` : dollars(n);
 }
 
 const STEPS: [bigint, string][] = [
@@ -39,7 +20,7 @@ const STEPS: [bigint, string][] = [
   [1_000n, "K"],
 ];
 
-/// Three significant digits and a letter: `33.8K`, `1.20M`, `950`.
+/// Three digits and a letter, towards zero: `33.8K`, `1.20M`, `950`. For amounts in units of 10^-6.
 function short(n: bigint): string {
   const whole = abs(n) / UNIT;
   for (const [size, letter] of STEPS) {
@@ -53,35 +34,50 @@ function short(n: bigint): string {
   return grouped(whole);
 }
 
-/// Money in three digits: `$33.8K`, `$469`. Under 100 dollars it is exact.
-export function compactDollars(n: bigint): string {
-  if (abs(n) < 100n * UNIT) return dollars(n);
-  return `${n < 0n ? "-" : ""}$${short(n)}`;
+/// An amount of SOL without its name, in three digits and towards zero: `0.0412`, `12.4`. Whole numbers up to a million keep all digits:
+/// `1,240`. Nobody needs more than six decimals.
+export function figure(n: bigint): string {
+  const sign = n < 0n ? "-" : "";
+  const whole = abs(n) / SOL;
+  if (whole >= UNIT) return sign + short(abs(n) / 1_000n);
+  if (n !== 0n && abs(n) < 1_000n) return `${sign}<0.000001`;
+  const rest = (abs(n) % SOL).toString().padStart(9, "0");
+  const first = whole > 0n ? 3 - whole.toString().length : rest.search(/[1-9]/) + 3;
+  const decimals = rest.slice(0, Math.min(Math.max(first, 0), 6)).replace(/0+$/, "");
+  return `${sign}${grouped(whole)}${decimals && `.${decimals}`}`;
+}
+
+/// `0.0412 SOL`
+export const sol = (n: bigint): string => `${figure(n)} SOL`;
+
+/// A gain or a loss, always with its sign: `+0.0412 SOL`.
+export const signedSol = (n: bigint): string => (n > 0n ? "+" : "") + sol(n);
+
+/// Every digit, without commas, as somebody would type it.
+function plain(n: bigint, decimals: number): string {
+  const digits = abs(n).toString().padStart(decimals + 1, "0");
+  const rest = digits.slice(-decimals).replace(/0+$/, "");
+  return `${n < 0n ? "-" : ""}${digits.slice(0, -decimals)}${rest && `.${rest}`}`;
+}
+export const plainSol = (n: bigint): string => plain(n, 9);
+export const plainCoins = (n: bigint): string => plain(n, 6);
+
+const withCommas = (text: string): string => text.replace(/\d+/, (whole) => grouped(BigInt(whole)));
+
+/// Every digit, for titles and for what somebody has typed: `1,234.500000001 SOL`, `1,234,567.890001`.
+export const exactSol = (n: bigint): string => `${withCommas(plainSol(n))} SOL`;
+export const exact = (n: bigint): string => withCommas(plainCoins(n));
+
+/// The same money in dollars, in three digits: `$5.54K`. `usd` is what one SOL costs.
+export function dollars(n: bigint, usd: number): string {
+  const amount = BigInt(Math.round((Number(n) / 1e3) * usd));
+  return amount < UNIT && n > 0n ? "<$1" : `$${short(amount)}`;
 }
 
 /// Coins: `1.23M`.
 export function compactCoins(n: bigint): string {
   if (abs(n) < UNIT && n !== 0n) return "<1";
   return `${n < 0n ? "-" : ""}${short(n)}`;
-}
-
-/// Every digit, for titles: `1,234,567.890001`.
-export function exact(n: bigint): string {
-  const rest = (abs(n) % UNIT).toString().padStart(6, "0").replace(/0+$/, "");
-  return `${n < 0n ? "-" : ""}${grouped(abs(n) / UNIT)}${rest ? `.${rest}` : ""}`;
-}
-
-const SMALL = "₀₁₂₃₄₅₆₇₈₉";
-
-/// What one coin costs, with four significant digits: `$0.0₅3384` for 0.000003384 dollars.
-export function coinPrice(price: bigint): string {
-  // price / 10^10 dollars
-  if (price >= 10_000_000_000n) return dollars(price / 10_000n);
-  const digits = price.toString().padStart(10, "0");
-  const zeros = digits.length - digits.replace(/^0+/, "").length;
-  const figures = digits.slice(zeros, zeros + 4).replace(/0+$/, "") || "0";
-  if (zeros < 4) return `$0.${"0".repeat(zeros)}${figures}`;
-  return `$0.0${[...zeros.toString()].map((d) => SMALL[Number(d)]).join("")}${figures}`;
 }
 
 /// `+4.2%`, `-31%`, `0%`, and `12x` for more than ten times as much. `ratio` is the change as a number: 0.042.
@@ -111,12 +107,15 @@ export function shortAddress(address: string): string {
   return `${address.slice(0, 4)}…${address.slice(-4)}`;
 }
 
-/// What somebody typed, as base units. `undefined` for anything that is not a positive amount with at most six decimals.
-export function parseAmount(text: string): bigint | undefined {
-  const clean = text.replace(/[,\s$]/g, "");
+/// What somebody typed, as base units. A comma is a decimal sign like a dot, because many phones have no dot on that keypad. Undefined for
+/// anything that is not a positive amount with at most this many decimals. There are fewer than a billion SOL, and no more coins of a kind.
+function parse(text: string, decimals: number): bigint | undefined {
+  const clean = text.replace(/\s/g, "").replaceAll(",", ".");
   if (!/^(\d+\.?\d*|\.\d+)$/.test(clean)) return undefined;
   const [whole, rest = ""] = clean.split(".");
-  if (rest.length > 6 || whole.length > 15) return undefined;
-  const n = BigInt(whole || "0") * UNIT + BigInt(rest.padEnd(6, "0"));
+  if (rest.length > decimals || whole.length > 9) return undefined;
+  const n = BigInt(whole + rest.padEnd(decimals, "0"));
   return n > 0n ? n : undefined;
 }
+export const parseSol = (text: string): bigint | undefined => parse(text, 9);
+export const parseCoins = (text: string): bigint | undefined => parse(text, 6);

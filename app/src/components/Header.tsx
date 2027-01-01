@@ -34,12 +34,13 @@ export function Header() {
   const path = usePathname();
   const links = PAGES.map(({ href, name }) => {
     const on = href === "/" ? path === "/" || path.startsWith("/coin") : path.startsWith(href);
+    const look = on ? "stroke-under text-cobalt" : "text-ink-3 hover:text-ink";
     return (
       <Link
         key={href}
         href={href}
         aria-current={on ? "page" : undefined}
-        className={`flex h-9 items-center pb-1 font-semibold transition-colors ${on ? "stroke-under text-cobalt" : "text-ink-3 hover:text-ink"}`}
+        className={`flex h-9 items-center pb-1 font-semibold transition-colors ${look}`}
       >
         {name}
       </Link>

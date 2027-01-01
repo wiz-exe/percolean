@@ -1,13 +1,14 @@
 """A Solana node for the tests of the SDK and of the keeper: the bank of tests/lib/world.py behind the JSON-RPC that web3.js speaks.
 
-It takes a free port on this computer, prints it as the first line, and ends when its standard input closes. A slot passes with every
-transaction, and each time that somebody asks for a slot that is still to come. A blockhash never expires. Methods that a node does
-not have, for the tests:
+It takes a free port on this computer, prints it as the first line with the addresses of the programs and whether Raydium's is there too,
+and ends when its standard input closes. A slot passes with every transaction, and each time that somebody asks for a slot that is still
+to come. A blockhash never expires. Methods that a node does not have, for the tests:
 
-    bankUser(dollars)          a wallet with SOL and, if dollars > 0, with USDC: the 64 bytes of its key
+    bankUser(lamports)         a wallet with so much SOL: the 64 bytes of its key
     bankNext(slots)            time passes
     bankClock(ms)              from now on a slot passes every so many milliseconds by itself
     bankTable(addresses)       a lookup table with these addresses
+    bankWrite(key, at, bytes)  an account has other bytes there
     bankCount()                how many transactions were sent
 """
 import base64
@@ -29,10 +30,8 @@ from solders.transaction import VersionedTransaction
 from solders.transaction_metadata import FailedTransactionMetadata
 from solders.transaction_status import InstructionErrorCustom, TransactionErrorInstructionError
 
-from lib.core import TOKEN_PROGRAM
-from lib.world import SOL, USD, World
+from lib.world import SOL, World
 
-ATA_PROGRAM = Pubkey.from_string("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL")
 GENESIS = 1_790_000_000
 B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
 
@@ -43,6 +42,14 @@ def base58(data: bytes) -> str:
         n, digit = divmod(n, 58)
         out = B58[digit] + out
     return "1" * (len(data) - len(data.lstrip(b"\0"))) + out
+
+
+def bytes_of(text: str) -> bytes:
+    """Back from base58, in any length."""
+    n = 0
+    for digit in text:
+        n = n * 58 + B58.index(digit)
+    return bytes(len(text) - len(text.lstrip("1"))) + n.to_bytes((n.bit_length() + 7) // 8, "big")
 
 
 def name_of(error) -> object:
@@ -79,9 +86,15 @@ class Node:
     def time(self, slot: int) -> int:
         return GENESIS + (slot - self.first) * 2 // 5
 
+    def next(self, slots: int = 1) -> None:
+        self.w.next(slots)
+        clock = self.w.vm.get_clock()
+        clock.unix_timestamp = self.time(clock.slot)
+        self.w.vm.set_clock(clock)
+
     def reach(self, config: dict) -> None:
         if config.get("minContextSlot", 0) > self.w.slot:
-            self.w.next()
+            self.next()
             raise Refused(-32016, "Minimum context slot has not been reached")
 
     # accounts
@@ -110,7 +123,7 @@ class Node:
                 if "dataSize" in rule and len(data) != rule["dataSize"]:
                     return False
                 if "memcmp" in rule:
-                    at, wanted = rule["memcmp"]["offset"], bytes(Pubkey.from_string(rule["memcmp"]["bytes"]))
+                    at, wanted = rule["memcmp"]["offset"], bytes_of(rule["memcmp"]["bytes"])
                     if data[at:at + len(wanted)] != wanted:
                         return False
             return True
@@ -181,7 +194,7 @@ class Node:
                 "instructions": [compiled(ix) for ix in tx.message.instructions], "addressTableLookups": []}}}
         for key in {str(key) for key in keys} | {*loaded["writable"], *loaded["readonly"]}:
             self.touched[key].append(signature)
-        self.w.next()
+        self.next()
         self.w.vm.expire_blockhash()
         return signature
 
@@ -207,16 +220,13 @@ class Node:
 
     # for the tests
 
-    def bankUser(self, dollars: int) -> list[int]:
+    def bankUser(self, lamports: int) -> list[int]:
         key = self.w.new_key()
-        self.w.vm.airdrop(key.pubkey(), 10 * SOL)
-        if dollars:
-            seeds = [bytes(key.pubkey()), bytes(TOKEN_PROGRAM), bytes(self.w.usdc_mint)]
-            self.w.token_account(self.w.usdc_mint, key.pubkey(), dollars * USD, Pubkey.find_program_address(seeds, ATA_PROGRAM)[0])
+        self.w.give(key.pubkey(), lamports)
         return list(bytes(key))
 
     def bankNext(self, slots: int) -> int:
-        self.w.next(slots)
+        self.next(slots)
         self.w.vm.expire_blockhash()
         return self.w.slot
 
@@ -225,7 +235,7 @@ class Node:
             while True:
                 sleep(ms / 1000)
                 with self.lock:
-                    self.w.next()
+                    self.next()
 
         threading.Thread(target=tick, daemon=True).start()
 
@@ -236,6 +246,12 @@ class Node:
         self.w.vm.set_account(address, Account(SOL, head + b"".join(bytes(Pubkey.from_string(a)) for a in addresses), TABLES))
         self.bankNext(1)
         return str(address)
+
+    def bankWrite(self, key: str, at: int, new: list[int]) -> None:
+        address = Pubkey.from_string(key)
+        a = self.w.vm.get_account(address)
+        data = bytes(a.data)
+        self.w.vm.set_account(address, Account(a.lamports, data[:at] + bytes(new) + data[at + len(new):], a.owner))
 
     def bankCount(self) -> int:
         return len(self.sent)
@@ -270,7 +286,9 @@ def serve() -> None:
     ThreadingHTTPServer.request_queue_size = 128  # connections that wait; more than five come at once
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    print(json.dumps({"port": server.server_address[1], "pad": str(node.w.pad_id), "core": str(node.w.core_id)}), flush=True)
+    w = node.w
+    first = {"port": server.server_address[1], "pad": str(w.pad_id), "core": str(w.core_id), "raydium": w.has_raydium}
+    print(json.dumps(first), flush=True)
     sys.stdin.read()
 
 

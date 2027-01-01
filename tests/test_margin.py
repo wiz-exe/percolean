@@ -18,21 +18,21 @@ from lib import keeper as k  # noqa: E402
 from lib.core import MAX_STALENESS, Portfolio, Status, markets_of  # noqa: E402
 from lib.keeper import Watched, follow, portfolio_of  # noqa: E402
 from lib.pad import Err as PadErr  # noqa: E402
-from lib.world import COIN, PACKET, SU, USD, Reply, User  # noqa: E402
-from test_end import dump, usd, withdraw_all  # noqa: E402
+from lib.world import COIN, MILLI, PACKET, SOL, SU, Reply, User  # noqa: E402
+from test_end import dump, sol, withdraw_all  # noqa: E402
 
 Err = c.Err
 PLACES = Portfolio.PLACES
-MILLION = 10**6 * COIN // SU  # size units
+SIZE = 250_000 * COIN // SU
 
 
-def launched(coins: int, bought: int = 1000) -> tuple[Watched, User, list[Pubkey]]:
-    """ann has bought coins for so many dollars of each."""
+def launched(coins: int, bought: int = 10) -> tuple[Watched, User, list[Pubkey]]:
+    """ann has bought coins for so many SOL of each."""
     w = Watched()
-    ann = w.user(1_000_000)
+    ann = w.user(10_000)
     mints = [w.launch(ann) for _ in range(coins)]
     for mint in mints:
-        w.buy(ann, mint, bought * USD)
+        w.buy(ann, mint, bought * SOL)
     w.next()
     for mint in mints:
         w.tend(mint)
@@ -52,16 +52,16 @@ def told(reply: Reply) -> str:
 
 def test_eight_coins() -> str:
     w, ann, mints = launched(PLACES + 1)
-    zoe = w.user(5000)
-    w.deposit(zoe, 300 * USD)
+    zoe = w.user(50)
+    w.deposit(zoe, 3 * SOL)
     sizes = []
     for i, mint in enumerate(mints[:PLACES]):
-        sizes.append(w.send(order(w, zoe, mint, 2 * MILLION * (-1) ** i), [zoe.key]))
+        sizes.append(w.send(order(w, zoe, mint, 2 * SIZE * (-1) ** i), [zoe.key]))
     ninth = mints[PLACES]
-    w.send(order(w, zoe, ninth, MILLION), [zoe.key], "InvalidArgument")
+    w.send(order(w, zoe, ninth, SIZE), [zoe.key], "InvalidArgument")
     w.close(zoe, mints[3])
     assert len(w.portfolio(zoe).positions) == PLACES - 1
-    w.send(order(w, zoe, ninth, MILLION), [zoe.key])
+    w.send(order(w, zoe, ninth, SIZE), [zoe.key])
     for mint in mints[:3] + mints[4:]:
         w.close(zoe, mint)
     withdraw_all(w, zoe)
@@ -72,52 +72,53 @@ def test_eight_coins() -> str:
 
 def test_what_a_client_passes() -> str:
     w, ann, mints = launched(PLACES)
-    zoe = w.user(5000)
-    w.deposit(zoe, 300 * USD)
+    zoe = w.user(50)
+    w.deposit(zoe, 3 * SOL)
     for mint in mints:
-        w.send(order(w, zoe, mint, 2 * MILLION), [zoe.key])
+        w.send(order(w, zoe, mint, 2 * SIZE), [zoe.key])
     first, second, third, own, markets = *mints[:3], portfolio_of(w, zoe), markets_of(w.portfolio(zoe))
 
     def another_price() -> None:
-        w.buy(ann, second, 500 * USD)
+        w.buy(ann, second, 5 * SOL)
         w.next(2)
         w.tend(second)
 
+    w.wrap(zoe, 0)
     another_price()
-    w.send(order(w, zoe, first, MILLION), [zoe.key], "InvalidAccountData")
-    w.send(order(w, zoe, first, -MILLION, reduce=True), [zoe.key], "InvalidAccountData")
-    w.send([w.core.withdraw(own, zoe.id, zoe.usdc, USD, markets)], [zoe.key], Err.STALE_PORTFOLIO_LEG)
+    w.send(order(w, zoe, first, SIZE), [zoe.key], "InvalidAccountData")
+    w.send(order(w, zoe, first, -SIZE, reduce=True), [zoe.key], "InvalidAccountData")
+    w.send([w.core.withdraw(own, zoe.id, zoe.wrapped, 10 * MILLI, markets)], [zoe.key], Err.STALE_PORTFOLIO_LEG)
     w.send([w.core.refresh(own, markets[:-1])], [zoe.key], Err.STALE_PORTFOLIO_LEG)
     w.send([w.core.refresh(own, markets[::-1])], [zoe.key], Err.MARKET_MISMATCH)
-    w.send([w.refresh_ix(zoe), w.core.withdraw(own, zoe.id, zoe.usdc, USD, markets[1:])], [zoe.key], Err.STALE_PORTFOLIO_LEG)
+    w.send([w.refresh_ix(zoe), w.core.withdraw(own, zoe.id, zoe.wrapped, 10 * MILLI, markets[1:])], [zoe.key], Err.STALE_PORTFOLIO_LEG)
 
     another_price()
-    trade = w.send(order(w, zoe, first, -MILLION, refresh=True, reduce=True), [zoe.key])
-    out = w.withdraw(zoe, USD)
-    more = order(w, zoe, first, MILLION, refresh=True)
+    trade = w.send(order(w, zoe, first, -SIZE, refresh=True, reduce=True), [zoe.key])
+    out = w.withdraw(zoe, 10 * MILLI)
+    more = order(w, zoe, first, SIZE, refresh=True)
     two = w.send([w.pad.tend(second), *more], [zoe.key])
     three = len(bytes(w.transaction([w.pad.tend(third), w.pad.tend(second), *more], [zoe.key])))
     assert three > PACKET
     return ("when another market of the user has a new price: op 23 InvalidAccountData and op 7 122 until op 10; a market left out "
-            f"122, another order 110. With 8 markets: tend, op 10, op 23 {told(trade)}; op 10, op 7 {told(out)}; a tend for a "
+            f"122, another order 110. With 8 markets: tend, op 10, op 23 {told(trade)}; op 10, op 7, unwrap {told(out)}; a tend for a "
             f"second coin in front {told(two)}, for a third {three} bytes, too many")
 
 
 def test_a_gain_carries_a_loss() -> str:
     """zoe is long in both coins, tom only in the one that falls, with the same money."""
-    w, ann, (up, down) = launched(2, 3000)
-    zoe, tom = w.user(5000), w.user(5000)
+    w, ann, (up, down) = launched(2, 30)
+    zoe, tom = w.user(50), w.user(50)
     for user, mints in ((zoe, (up, down)), (tom, (down,))):
-        w.deposit(user, 500 * USD)
+        w.deposit(user, 5 * SOL)
         for mint in mints:
-            w.send(order(w, user, mint, 2 * MILLION), [user.key])
+            w.send(order(w, user, mint, 2 * SIZE), [user.key])
     follow(w, down)
     withdraw_all(w, zoe)
     withdraw_all(w, tom)
     spare = w.portfolio(zoe).money - w.portfolio(tom).money
     w.deposit(tom, spare)
     money = w.portfolio(zoe).money
-    w.buy(ann, up, 6000 * USD)
+    w.buy(ann, up, 60 * SOL)
     dump(w, ann, down, 95)
     n = 0
     while w.position(tom, down):
@@ -134,20 +135,20 @@ def test_a_gain_carries_a_loss() -> str:
         w.refresh(zoe)
         w.close(zoe, mint)
     withdraw_all(w, zoe)
-    return (f"both have {usd(money)}; after {n} prices tom is broke and zoe's locks are full, because the vault pays her gain at "
-            f"once. She closes both, and has won {usd(w.tokens(zoe.usdc) - 5000 * USD)}")
+    return (f"both have {sol(money)}; after {n} prices tom is broke and zoe's locks are full, because the vault pays her gain at "
+            f"once. She closes both, and has won {sol(w.sol(zoe) + w.rent(Portfolio.SIZE) - 50 * SOL)}")
 
 
 def test_a_gain_that_nobody_has_paid_yet() -> str:
     """The other side of zoe's gain is not the vault but cat, and nobody has refreshed cat."""
-    w, ann, (up, down) = launched(2, 5000)
-    zoe, cat, tim = (w.user(5000) for _ in range(3))
+    w, ann, (up, down) = launched(2, 50)
+    zoe, cat, tim = (w.user(50) for _ in range(3))
     for user, orders in ((cat, ((up, -3),)), (zoe, ((up, 3), (down, 3))), (tim, ())):
-        w.deposit(user, 500 * USD)
-        for mint, millions in orders:
-            w.send(order(w, user, mint, millions * MILLION), [user.key])
+        w.deposit(user, 5 * SOL)
+        for mint, times in orders:
+            w.send(order(w, user, mint, times * SIZE), [user.key])
     withdraw_all(w, zoe)
-    w.buy(ann, up, 3000 * USD)
+    w.buy(ann, up, 30 * SOL)
     dump(w, ann, down, 95)
 
     own, takeable = portfolio_of(w, zoe), None
@@ -157,7 +158,7 @@ def test_a_gain_that_nobody_has_paid_yet() -> str:
             steps = k.takeover_ixs(w, tim, own, down)
             k.look(w, steps, [tim.key])
             w.send([w.refresh_ix(cat), *steps], [tim.key], Err.POSITION_HEALTHY)
-            takeable = f"an equity of {usd(w.equity(zoe))} for {usd(w.portfolio(zoe).totalMm)} of maintenance margin"
+            takeable = f"an equity of {sol(w.equity(zoe))} for {sol(w.portfolio(zoe).totalMm)} of maintenance margin"
         w.next(2)
         w.tend(up)
         w.tend(down)
@@ -170,20 +171,20 @@ def test_a_gain_that_nobody_has_paid_yet() -> str:
     w.refresh(zoe)
     assert paid > 0 and w.portfolio(zoe).money == equity + paid
     return (f"with {takeable} a keeper can take her position, later op 10 answers 107, and op 12 closes it with an equity of "
-            f"{usd(equity)}: the buffer pays {usd(paid)}, and then zoe gets her whole gain. If cat is refreshed first, neither is "
+            f"{sol(equity)}: the buffer pays {sol(paid)}, and then zoe gets her whole gain. If cat is refreshed first, neither is "
             "possible")
 
 
 def test_one_market_dies() -> str:
     """ben goes broke in the first coin and owes more than its buffer has. zoe is short there, with less than cat, and has seven other
     coins."""
-    w, ann, mints = launched(PLACES + 1, 5000)
+    w, ann, mints = launched(PLACES + 1, 50)
     dying, alive, another, ninth = mints[0], mints[1], mints[2], mints[PLACES]
-    zoe, ben, cat = w.user(5000), w.user(5000), w.user(5000)
+    zoe, ben, cat = w.user(50), w.user(50), w.user(50)
     for user, orders in ((ben, ((dying, 3),)), (cat, ((dying, -4),)), (zoe, [(dying, -2)] + [(mint, 1) for mint in mints[1:PLACES]])):
-        w.deposit(user, 500 * USD)
-        for mint, millions in orders:
-            w.send(order(w, user, mint, millions * MILLION), [user.key])
+        w.deposit(user, 5 * SOL)
+        for mint, times in orders:
+            w.send(order(w, user, mint, times * SIZE), [user.key])
     withdraw_all(w, ben)
     dump(w, ann, dying, 95)
     follow(w, dying, lambda: -w.equity(ben) > w.market(dying).bankruptcyBuffer)
@@ -195,17 +196,17 @@ def test_one_market_dies() -> str:
     def goes_on(when: str) -> None:
         """Trade, withdraw, close and open again elsewhere."""
         w.next(2)
-        trade = w.send(order(w, zoe, alive, MILLION // 10, refresh=True), [zoe.key])
-        w.withdraw(zoe, USD)
+        trade = w.send(order(w, zoe, alive, SIZE // 10, refresh=True), [zoe.key])
+        w.withdraw(zoe, 10 * MILLI)
         w.send(order(w, zoe, another, -w.position(zoe, another), refresh=True, reduce=True), [zoe.key])
-        w.send(order(w, zoe, another, MILLION, refresh=True), [zoe.key])
+        w.send(order(w, zoe, another, SIZE, refresh=True), [zoe.key])
         w.tend(dying)
         said.append(f"{when} {told(trade)}")
 
-    stale = w.try_send(order(w, zoe, alive, MILLION // 10), [zoe.key]).error
-    w.send(order(w, zoe, dying, MILLION, refresh=True, reduce=True), [zoe.key], PadErr.PRICE)
+    stale = w.try_send(order(w, zoe, alive, SIZE // 10), [zoe.key]).error
+    w.send(order(w, zoe, dying, SIZE, refresh=True, reduce=True), [zoe.key], PadErr.PRICE)
     goes_on("in the wind-down")
-    old = w.trade_ix(zoe, alive, True, MILLION // 10)
+    old = w.trade_ix(zoe, alive, True, SIZE // 10)
     for owner in portfolio_of(w, zoe), portfolio_of(w, cat), w.places(dying).maker:
         k.settle(w, owner)
         k.clear(w, dying, owner)
@@ -213,11 +214,11 @@ def test_one_market_dies() -> str:
     k.resolve(w, dying)
     goes_on("behind op 16")
     k.close_market(w, dying, Err.NONZERO_STATE)
-    w.send(order(w, zoe, ninth, MILLION, refresh=True), [zoe.key], "InvalidArgument")
+    w.send(order(w, zoe, ninth, SIZE, refresh=True), [zoe.key], "InvalidArgument")
     before = w.portfolio(zoe).money
     k.claim(w, dying, portfolio_of(w, zoe))
     got = w.portfolio(zoe).money - before
-    w.send(order(w, zoe, ninth, MILLION, refresh=True), [zoe.key])
+    w.send(order(w, zoe, ninth, SIZE, refresh=True), [zoe.key])
     k.claim(w, dying, portfolio_of(w, cat))
     w.tend(dying)
     k.close_market(w, dying)
@@ -229,16 +230,16 @@ def test_one_market_dies() -> str:
     withdraw_all(w, zoe)
     assert w.portfolio(zoe).money == 0 and 0 < got < due
     return (f"zoe trades, withdraws, closes and opens elsewhere: {', '.join(said)}; without op 10 {stale}, an order in the dead "
-            f"market 1033, a list with the closed market {gone}; op 17 pays {usd(got)} of her gain of {usd(due)}")
+            f"market 1033, a list with the closed market {gone}; op 17 pays {sol(got)} of her gain of {sol(due)}")
 
 
 def test_broke_in_one_of_two() -> str:
     """Only free money is there for all positions. The lock of one position never pays for another."""
-    w, ann, (down, still) = launched(2, 3000)
-    zoe = w.user(5000)
-    w.deposit(zoe, 500 * USD)
+    w, ann, (down, still) = launched(2, 30)
+    zoe = w.user(50)
+    w.deposit(zoe, 5 * SOL)
     for mint in (down, still):
-        w.send(order(w, zoe, mint, 2 * MILLION), [zoe.key])
+        w.send(order(w, zoe, mint, 2 * SIZE), [zoe.key])
     withdraw_all(w, zoe)
     dump(w, ann, down, 95)
     follow(w, down, lambda: w.try_send([w.refresh_ix(zoe)], [w.admin]).error == Err.INSUFFICIENT_MARGIN)
@@ -246,28 +247,28 @@ def test_broke_in_one_of_two() -> str:
     k.bury(w, portfolio_of(w, zoe))
     paid, (left,) = buffer - w.market(down).bankruptcyBuffer, w.portfolio(zoe).positions
     assert left.market == w.places(still).market and left.lockedMm == left.cachedMm == equity + paid
-    assert w.position(zoe, still) == 2 * MILLION and w.position(zoe, down) == 0
+    assert w.position(zoe, still) == 2 * SIZE and w.position(zoe, down) == 0
     w.close(zoe, still)
     withdraw_all(w, zoe)
-    return (f"op 12 closes the position that fell and nothing else, with an equity of {usd(equity)}: the lock of the other one "
-            f"stays, and the buffer pays {usd(paid)}")
+    return (f"op 12 closes the position that fell and nothing else, with an equity of {sol(equity)}: the lock of the other one "
+            f"stays, and the buffer pays {sol(paid)}")
 
 
 def test_an_old_price_elsewhere() -> str:
     """One of zoe's coins has had no price for longer than maxStaleness, and nobody has called op 14."""
     w, ann, (forgotten, alive) = launched(2)
-    zoe = w.user(5000)
-    w.deposit(zoe, 200 * USD)
+    zoe = w.user(50)
+    w.deposit(zoe, 2 * SOL)
     for mint in (forgotten, alive):
-        w.send(order(w, zoe, mint, MILLION), [zoe.key])
+        w.send(order(w, zoe, mint, SIZE), [zoe.key])
     w.next(MAX_STALENESS + 1)
     w.tend(alive)
-    for size in (MILLION, -MILLION):
+    for size in (SIZE, -SIZE):
         w.send(order(w, zoe, alive, size, refresh=True, reduce=size < 0), [zoe.key], Err.ORACLE_STALE)
-    w.withdraw(zoe, USD, fails=Err.STALE_PORTFOLIO_LEG)
+    w.withdraw(zoe, 10 * MILLI, fails=Err.STALE_PORTFOLIO_LEG)
     w.tend(forgotten)
-    w.withdraw(zoe, USD)
-    w.send(order(w, zoe, alive, -MILLION, refresh=True, reduce=True), [zoe.key])
+    w.withdraw(zoe, 10 * MILLI)
+    w.send(order(w, zoe, alive, -SIZE, refresh=True, reduce=True), [zoe.key])
     return "no trade, no close (106) and no withdrawal (122) in any coin, until somebody sends tend for the forgotten one"
 
 

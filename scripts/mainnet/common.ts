@@ -2,7 +2,16 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { type AddressLookupTableAccount, Connection, Keypair, type Sent, type TransactionInstruction, send } from "../../sdk/src/index.ts";
+import {
+  type AddressLookupTableAccount,
+  Connection,
+  Keypair,
+  type PublicKey,
+  SYSTEM_PROGRAM,
+  type Sent,
+  type TransactionInstruction,
+  send,
+} from "../../sdk/src/index.ts";
 
 // Node on Windows crashes if it ends at once while connections are open. After this it ends by itself.
 process.on("uncaughtException", (problem) => {
@@ -30,7 +39,7 @@ export function readKey(name: KeyName): Keypair {
 }
 
 const NETWORK_FILE = new URL("../../networks/mainnet.json", import.meta.url);
-/** `treasury` is the wallet that gets the fees of the protocol. `sha256` belongs to the programs in `build`. `table` is there after the last step. */
+/** `treasury` gets the fees of the protocol. `sha256` belongs to the programs in `build`. `table` is there after the last step. */
 export type Network = {
   name: string;
   rpc: string;
@@ -38,7 +47,6 @@ export type Network = {
   core: string;
   admin: string;
   treasury: string;
-  usdc: string;
   table: string;
   sha256: { pad: string; core: string };
 };
@@ -53,6 +61,15 @@ export const connect = () =>
 
 export const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
 export const sol = (lamports: number | bigint) => `${(Number(lamports) / 1e9).toFixed(4)} SOL`;
+
+/** Throws if this is no wallet. `why` is the rest of the sentence. */
+export async function checkWallet(rpc: Connection, address: PublicKey, why: string): Promise<void> {
+  const account = await rpc.getAccountInfo(address);
+  if (!account) {
+    throw new Error(`${address} has never been used on this chain. Send something to it first, so that a typing error cannot happen.`);
+  }
+  if (!account.owner.equals(SYSTEM_PROGRAM) || account.data.length > 0) throw new Error(`${address} ${why}`);
+}
 
 /** Micro lamports for one compute unit. */
 export const PRIORITY = 100_000n;

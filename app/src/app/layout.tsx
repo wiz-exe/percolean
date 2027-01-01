@@ -16,8 +16,9 @@ export const metadata: Metadata = {
   title: { default: SITE_NAME, template: `%s, ${SITE_NAME}` },
   description: SITE_TAGLINE,
   applicationName: SITE_NAME,
-  openGraph: { type: "website", url: SITE_URL, siteName: SITE_NAME, title: SITE_NAME, description: SITE_TAGLINE },
-  twitter: { card: "summary", title: SITE_NAME, description: SITE_TAGLINE },
+  // Without a title and an address here, so that the preview of a link gets those of its own page.
+  openGraph: { type: "website", siteName: SITE_NAME },
+  twitter: { card: "summary_large_image" },
   // Search engines should not list a site whose money is not real.
   robots: IS_MAINNET ? undefined : { index: false, follow: false },
 };

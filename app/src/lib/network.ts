@@ -19,7 +19,7 @@ export const IS_OPEN = ADDRESSES.table !== "";
 
 export const NOT_OPEN = "Not on mainnet yet";
 /// What the strip under the header says. Empty on mainnet.
-export const NETWORK_NOTE = !IS_OPEN ? `${NOT_OPEN}.` : IS_MAINNET ? "" : "Local chain. Coins and dollars here are not real.";
+export const NETWORK_NOTE = !IS_OPEN ? `${NOT_OPEN}.` : IS_MAINNET ? "" : "Local chain. Coins and SOL here are not real.";
 
 const EXPLORER = "https://explorer.solana.com";
 const cluster = IS_MAINNET ? "" : `?cluster=custom&customUrl=${encodeURIComponent(ADDRESSES.rpc)}`;

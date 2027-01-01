@@ -6,6 +6,7 @@ import {
   type Coin,
   type CoinState,
   type Market,
+  type PoolPlaces,
   type Portfolio,
   decodeCoin,
   decodeMarket,
@@ -25,7 +26,8 @@ function revive(value: unknown): unknown {
 }
 
 type Blob = string | [number, ...(number | string)[]];
-type Row = [number, number | null, number | null, string];
+/** Coin, market, the vault's portfolio, its SOL, and the SOL that Raydium has paid to the coin's mover. */
+type Row = [number, number | null, number | null, string, string];
 type State = { slot: string; coins: Row[]; folios: (number | null)[] };
 export type Step = {
   from: number;
@@ -60,17 +62,22 @@ for (const blob of file.blobs) {
 export const blob = (n: number) => blobs[n]!;
 
 type Keys<Names extends string> = Record<Names, PublicKey>;
-export const network = revive(file.network) as Keys<"pad" | "core" | "quoteMint" | "treasury" | "config" | "dex" | "coreVault">;
-export const at = new Addresses(network.pad, network.core, network.quoteMint);
-export const addresses = file.addresses.map(revive) as (Record<string, PublicKey> & { salt: Uint8Array })[];
+export const network = revive(file.network) as Keys<"pad" | "core" | "treasury" | "ammConfig" | "config" | "dex" | "coreVault">;
+export const at = new Addresses(network.pad, network.core);
+export const addresses = file.addresses.map(revive) as (Record<string, PublicKey> & { salt: Uint8Array; poolPlaces: PoolPlaces })[];
 export const records = file.records.map((r) => ({ kind: r.kind, data: blob(r.blob), fields: revive(r.fields) as object }));
 export const instructions = Object.entries(file.instructions).flatMap(([builder, found]) =>
   found.map((x) => ({ builder, args: revive(x.args), keys: x.keys, data: x.data })),
 );
 export const stories = file.stories;
 
-/** All accounts of a bank. */
-export type Bank = { readonly slot: bigint; readonly coins: readonly CoinState[]; readonly folios: readonly (Portfolio | null)[] };
+/** All accounts of a bank, and for each coin what Raydium has paid for it and nobody has collected. */
+export type Bank = {
+  readonly slot: bigint;
+  readonly coins: readonly CoinState[];
+  readonly waits: readonly bigint[];
+  readonly folios: readonly (Portfolio | null)[];
+};
 
 const decoded = new Map<number, unknown>();
 function record<T>(n: number | null, decode: (data: Uint8Array) => T): T | null {
@@ -81,11 +88,13 @@ function record<T>(n: number | null, decode: (data: Uint8Array) => T): T | null 
 
 export function bank(state: State): Bank {
   const slot = revive(state.slot) as bigint;
-  const coins = state.coins.flatMap(([coin, market, maker, cash]) => {
+  const rows = state.coins.flatMap(([coin, market, maker, cash, paid]) => {
     const found = record<Coin>(coin, decodeCoin);
     const [m, k] = [record<Market>(market, decodeMarket), record<Portfolio>(maker, decodePortfolio)];
-    return found ? [{ coin: found, market: m, maker: k, cash: revive(cash) as bigint, slot }] : [];
+    const money = [cash, paid].map((n) => revive(n) as bigint);
+    return found ? [{ coin: { coin: found, market: m, maker: k, cash: money[0]!, slot }, waits: money[1]! }] : [];
   });
-  return { slot, coins, folios: state.folios.map((n) => record<Portfolio>(n, decodePortfolio)) };
+  const folios = state.folios.map((n) => record<Portfolio>(n, decodePortfolio));
+  return { slot, coins: rows.map((row) => row.coin), waits: rows.map((row) => row.waits), folios };
 }
 export const numbers = (event: string[]) => event.map((n) => revive(n) as bigint);

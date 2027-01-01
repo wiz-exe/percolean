@@ -4,7 +4,7 @@
 export interface Fill {
   /// Size units, above 0 for a purchase and below 0 for a sale.
   size: bigint;
-  /// Core's price: USDC base units for a contract.
+  /// Core's price: lamports for a contract.
   price: bigint;
 }
 

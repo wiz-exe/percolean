@@ -1,11 +1,12 @@
-/// Where the picture and the document of a new coin are kept, always under a name that is the hash of the content, so everybody can check that
-/// nobody changed it later. With PINATA_JWT on IPFS. Else with this site: in the Blob store that is connected to it on Vercel, and on a chain without
-/// real money in the folder `.data`. Only the server runs this. No key and no answer of these services reaches a browser.
+/// Where the picture and the document of a new coin are kept, always under a name that is the hash of the content, so everybody can check
+/// that nobody changed it later. With PINATA_JWT on IPFS. Else with this site: in the Blob store that is connected to it on Vercel, and on
+/// a chain without real money in the folder `.data`. Only the server runs this. No key and no answer of these services reaches a browser.
 import { BlobNotFoundError, head, put } from "@vercel/blob";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { IS_MAINNET } from "../network.ts";
+import { SITE_URL } from "../site.ts";
 
 const FOLDER = join(process.cwd(), ".data");
 const ENDINGS = {
@@ -19,7 +20,9 @@ export type Kept = keyof typeof ENDINGS;
 
 /// Vercel writes one of the two when a store is connected.
 const hasBlobs = (): boolean => !!(process.env.BLOB_STORE_ID || process.env.BLOB_READ_WRITE_TOKEN);
-export const canStore = (): boolean => !!process.env.PINATA_JWT || hasBlobs() || !IS_MAINNET;
+/// A file that this site keeps itself is found under the site's address. That goes into the coin for ever, so on mainnet it has to be a
+/// public one.
+export const canStore = (): boolean => !!process.env.PINATA_JWT || !IS_MAINNET || (hasBlobs() && SITE_URL.startsWith("https://"));
 
 /// The address of the stored file. `site` is the origin for files that this site keeps itself.
 export async function store(bytes: Uint8Array, type: Kept, site: string): Promise<string> {
@@ -27,7 +30,8 @@ export async function store(bytes: Uint8Array, type: Kept, site: string): Promis
   const name = `${createHash("sha256").update(bytes).digest("hex")}.${ENDINGS[type]}`;
   if (hasBlobs()) {
     // the same name has the same content
-    await put(name, Buffer.from(bytes), { access: "public", contentType: type, allowOverwrite: true, abortSignal: AbortSignal.timeout(20_000) });
+    const abortSignal = AbortSignal.timeout(20_000);
+    await put(name, Buffer.from(bytes), { access: "public", contentType: type, allowOverwrite: true, abortSignal });
   } else {
     if (IS_MAINNET) throw new Error("no storage");
     await mkdir(FOLDER, { recursive: true });

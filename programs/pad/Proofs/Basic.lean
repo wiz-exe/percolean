@@ -93,8 +93,8 @@ Nearly every theorem about the vault's money needs the first four formulas, so t
 /- `value(q, p)`: what `q` size units are worth at the price `p`, rounded up. -/
 def worth (q p : Nat) : Nat := (q * p + 999999) / 10 ^ 6
 
-/- `margin(q, p, rate)`: `rate + 20` bps of that, rounded up, but at least 100,000. No contracts need no margin. -/
-def margin (q p rate : Nat) : Nat := if q = 0 then 0 else max 100000 ((worth q p * (rate + 20) + 9999) / 10 ^ 4)
+/- `margin(q, p, rate)`: `rate + 20` bps of that, rounded up, but at least 0.001 SOL. No contracts need no margin. -/
+def margin (q p rate : Nat) : Nat := if q = 0 then 0 else max 1000000 ((worth q p * (rate + 20) + 9999) / 10 ^ 4)
 
 /- The rate of I8: the initial margin while both sides of the users have contracts, and the maintenance margin while one of
 them is empty. -/
@@ -137,7 +137,7 @@ theorem marginOf_ok {q p rate m : UInt64} {s s' : SvmState} (h : marginOf q p ra
     obtain ⟨rfl, rfl⟩ := pure_ok k2
     rw [hv, show (rate + 20).toNat = rate.toNat + 20 from add_toNat hrate, show (10000 : UInt64).toNat = 10 ^ 4 from rfl]
       at hpart
-    rw [ite_eq_right (mt zero_toNat.mpr hq), larger_toNat, show (100000 : UInt64).toNat = 100000 from rfl]
+    rw [ite_eq_right (mt zero_toNat.mpr hq), larger_toNat, show leastMargin.toNat = 1000000 from rfl]
     generalize worth q.toNat p.toNat * (rate.toNat + 20) = n at hpart ⊢
     exact ⟨by omega, rfl⟩
 
@@ -151,13 +151,13 @@ theorem rateOf_ok (longs shorts im mm : UInt64) :
   · rw [ite_eq_left (hc.mp h)]
   · rw [ite_eq_right (mt hc.mpr h)]
 
-/- What a sale may add to the vault's risk without paying for it: 10 bps of the curve's money, rounded down. -/
+/- What a sale may add to the vault's risk without paying for it: 3 bps of the curve's money, rounded down. -/
 theorem freeOf_ok {x free : UInt64} {s s' : SvmState} (h : freeOf x s = .ok free s') :
-    free.toNat = x.toNat * 10 / 10 ^ 4 ∧ s' = s := by
+    free.toNat = x.toNat * 3 / 10 ^ 4 ∧ s' = s := by
   obtain ⟨_, hfree, hs⟩ := fl_ok h
   exact ⟨hfree, hs⟩
 
-/- Contracts are worth at most `w` whole base units exactly if they are before the rounding. -/
+/- Contracts are worth at most `w` whole lamports exactly if they are before the rounding. -/
 theorem worth_le {q p w : Nat} : worth q p ≤ w ↔ q * p ≤ w * 10 ^ 6 := by
   unfold worth
   generalize q * p = n

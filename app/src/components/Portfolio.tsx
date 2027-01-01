@@ -2,11 +2,11 @@
 
 import Link from "next/link";
 import { useState, type ReactNode } from "react";
-import { change, compactCoins, compactDollars, dollars, exact, parseAmount, percent, signedDollars } from "@/lib/format";
+import { change, compactCoins, exact, parseSol, percent, plainSol, signedSol, sol } from "@/lib/format";
 import { Plate } from "./Plate";
 import { ButtonText, Sent } from "./Sent";
-import { IDLE, isBusy, type CoinName, type PositionRow, type Sending } from "./types";
-import { Bone, BUTTON, DOT, INPUT, Notice, toneOf } from "./ui";
+import { EARLY, IDLE, isBusy, type CoinName, type PositionRow, type Sending } from "./types";
+import { Bone, BUTTON, DOT, INPUT, Notice, NotYours, toneOf } from "./ui";
 
 export interface Balance {
   equity: bigint;
@@ -29,18 +29,34 @@ export interface Holding extends Held {
 }
 
 export interface Launched extends Held {
-  owed: bigint;
+  /// What the creator can claim now.
+  fees: bigint;
 }
 
 export type Placed = PositionRow & Held;
 
 /// Everything of one user: one balance for all perp positions, the coins he holds, the coins he launched.
-export function Portfolio({ balance, positions, holdings, launched, failed, onRetry, sending = {}, onDeposit, onWithdraw, onClose, onClaim }: {
+export function Portfolio({
+  balance,
+  positions,
+  holdings,
+  launched,
+  foreign,
+  failed,
+  onRetry,
+  sending = {},
+  onDeposit,
+  onWithdraw,
+  onClose,
+  onClaim,
+}: {
   /// Undefined until the first answer.
   balance?: Balance;
   positions?: Placed[];
   holdings?: Holding[];
   launched?: Launched[];
+  /// The user's token account for SOL belongs to somebody else.
+  foreign?: boolean;
   failed?: boolean;
   onRetry?: () => void;
   /// By what is being sent: "money", "close <mint>" or "claim <mint>".
@@ -64,6 +80,11 @@ export function Portfolio({ balance, positions, holdings, launched, failed, onRe
           </Notice>
         </div>
       )}
+      {foreign && (
+        <div className="mt-6">
+          <NotYours symbol="SOL" />
+        </div>
+      )}
       <div className="mt-8 grid grid-cols-1 items-start gap-10 md:grid-cols-[minmax(0,1fr)_21rem]">
         <div>
           <dl className="grid grid-cols-3 gap-4">
@@ -71,7 +92,12 @@ export function Portfolio({ balance, positions, holdings, launched, failed, onRe
             <Figure name="In use" value={balance?.used} />
             <Figure name="Free" value={balance?.free} />
           </dl>
-          <Part title="Positions" note={positions && positions.length > 1 ? "All positions share this balance." : undefined} empty="No open positions." rows={positions}>
+          <Part
+            title="Positions"
+            note={positions && positions.length > 1 ? "All positions share this balance." : undefined}
+            empty="No open positions."
+            rows={positions}
+          >
             {(rows) => (
               <ul>
                 {rows.map((p) => (
@@ -79,13 +105,16 @@ export function Portfolio({ balance, positions, holdings, launched, failed, onRe
                     <p className="num flex flex-wrap gap-x-3 font-semibold">
                       <span>
                         <span aria-hidden className={`${DOT} ${p.side === "long" ? "bg-up" : "bg-down"}`} />
-                        {p.side === "long" ? "Long" : "Short"} {dollars(p.size)}
+                        {p.side === "long" ? "Long" : "Short"} {sol(p.size)}
                       </span>
-                      {p.gain !== undefined && <span className={toneOf(p.gain)}>{signedDollars(p.gain)}</span>}
+                      {p.gain !== undefined && <span className={toneOf(p.gain)}>{signedSol(p.gain)}</span>}
                     </p>
-                    <p className="num text-[0.9375rem] text-ink-3">
-                      {p.liquidation === undefined ? "No liquidation" : `Liquidation ${compactDollars(p.liquidation)} (${percent(change(p.now, p.liquidation))})`}
+                    <p className="num text-[0.9375rem] text-ink-3" title={EARLY}>
+                      {p.liquidation === undefined
+                        ? "No liquidation"
+                        : `Liquidation ${sol(p.liquidation)} (${percent(change(p.now, p.liquidation))})`}
                     </p>
+                    {p.apart && <p className="mt-1 text-[0.9375rem] text-ink-2">{p.apart}</p>}
                   </Row>
                 ))}
               </ul>
@@ -106,7 +135,7 @@ export function Portfolio({ balance, positions, holdings, launched, failed, onRe
                 <Link href={`/coin/${h.mint}`} className="group block text-center">
                   <Plate address={h.mint} symbol={h.symbol} picture={h.picture} sold={h.sold} />
                   <span className="mt-2.5 block text-balance break-words font-display text-[1.25rem] leading-[1.1]">{h.name}</span>
-                  <span className="num block font-semibold">{dollars(h.worth)}</span>
+                  <span className="num block font-semibold">{sol(h.worth)}</span>
                   <span className="num block text-[0.9375rem] text-ink-3" title={exact(h.coins)}>
                     {compactCoins(h.coins)}
                   </span>
@@ -122,8 +151,15 @@ export function Portfolio({ balance, positions, holdings, launched, failed, onRe
           {(rows) => (
             <ul>
               {rows.map((c) => (
-                <Row key={c.mint} coin={c} sending={sending[`claim ${c.mint}`]} button="Claim" disabled={c.owed === 0n} onClick={() => void onClaim(c)}>
-                  <p className="num font-semibold">{dollars(c.owed)}</p>
+                <Row
+                  key={c.mint}
+                  coin={c}
+                  sending={sending[`claim ${c.mint}`]}
+                  button="Claim"
+                  disabled={c.fees === 0n}
+                  onClick={() => void onClaim(c)}
+                >
+                  <p className="num font-semibold">{sol(c.fees)}</p>
                   <p className="text-[0.9375rem] text-ink-3">Fees</p>
                 </Row>
               ))}
@@ -139,8 +175,8 @@ function Figure({ name, value }: { name: string; value?: bigint }) {
   return (
     <div>
       <dt className="text-ink-3">{name}</dt>
-      <dd className="num truncate text-[clamp(1.25rem,0.8rem+1.7vw,1.875rem)] font-semibold leading-tight">
-        {value === undefined ? <Bone className="mt-2 h-6 w-20" /> : dollars(value)}
+      <dd className="num text-[clamp(1.25rem,0.8rem+1.7vw,1.875rem)] font-semibold leading-tight">
+        {value === undefined ? <Bone className="mt-2 h-6 w-20" /> : sol(value)}
       </dd>
     </div>
   );
@@ -154,7 +190,7 @@ function Money({ balance, sending = IDLE, onDeposit, onWithdraw }: {
 }) {
   const [text, setText] = useState("");
   const [way, setWay] = useState<"in" | "out">("in");
-  const amount = parseAmount(text);
+  const amount = parseSol(text);
   const busy = isBusy(sending);
   const send = async (to: "in" | "out") => {
     if (amount === undefined) return;
@@ -167,7 +203,7 @@ function Money({ balance, sending = IDLE, onDeposit, onWithdraw }: {
         <label htmlFor="money" className="font-semibold">
           Amount
         </label>
-        {balance && <span className="num truncate text-ink-3">Wallet {dollars(balance.wallet)}</span>}
+        {balance && <span className="num text-right text-ink-3">Wallet {sol(balance.wallet)}</span>}
       </div>
       <div className="relative">
         <input
@@ -177,11 +213,21 @@ function Money({ balance, sending = IDLE, onDeposit, onWithdraw }: {
           placeholder="0"
           value={text}
           disabled={busy}
+          aria-invalid={amount === undefined && /[1-9]/.test(text)}
           onChange={(e) => setText(e.target.value.replace(/[^\d.,]/g, ""))}
           className={`${INPUT} num h-14 pr-16 text-[2.125rem] font-semibold`}
         />
-        <span className="pointer-events-none absolute bottom-3 right-0 text-ink-3">USDC</span>
+        <span className="pointer-events-none absolute bottom-3 right-0 text-ink-3">SOL</span>
       </div>
+      {/* the page shows three digits, and with those alone nobody could take out all of it at once */}
+      <button
+        type="button"
+        onClick={() => balance && setText(plainSol(balance.free))}
+        disabled={busy || !balance?.free}
+        className={`${BUTTON.small} mt-3`}
+      >
+        All that is free
+      </button>
       <div className="mt-4 grid grid-cols-2 gap-2.5">
         <button
           type="button"
@@ -208,7 +254,13 @@ function Money({ balance, sending = IDLE, onDeposit, onWithdraw }: {
   );
 }
 
-function Part<T>({ title, note, empty, rows, children }: { title: string; note?: string; empty: string; rows?: T[]; children: (rows: T[]) => ReactNode }) {
+function Part<T>({ title, note, empty, rows, children }: {
+  title: string;
+  note?: string;
+  empty: string;
+  rows?: T[];
+  children: (rows: T[]) => ReactNode;
+}) {
   return (
     <section className="mt-12">
       <div className="flex flex-wrap items-baseline gap-x-4">
@@ -235,7 +287,10 @@ function Row({ coin, children, button, disabled, onClick, sending = IDLE }: {
           <Plate address={coin.mint} symbol={coin.symbol} picture={coin.picture} sold={coin.sold} />
         </Link>
         <div className="min-w-0 flex-1 sm:flex sm:items-center sm:gap-6">
-          <Link href={`/coin/${coin.mint}`} className="block break-words font-display text-[1.375rem] leading-[1.1] hover:text-cobalt-bright sm:w-40 sm:flex-none">
+          <Link
+            href={`/coin/${coin.mint}`}
+            className="block break-words font-display text-[1.375rem] leading-[1.1] hover:text-cobalt-bright sm:w-40 sm:flex-none"
+          >
             {coin.name}
           </Link>
           <div className="min-w-0 leading-snug">{children}</div>

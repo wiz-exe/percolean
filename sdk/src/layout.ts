@@ -7,7 +7,7 @@ import { PublicKey } from "@solana/web3.js";
 type Kind = "u8" | "u16" | "u32" | "u64" | "key";
 type Table = Readonly<Record<string, readonly [Kind, number]>>;
 type Value<K extends Kind> = K extends "u64" ? bigint : K extends "key" ? PublicKey : number;
-type Row<T extends Table> = { readonly [Name in keyof T]: Value<T[Name][0]> };
+export type Row<T extends Table> = { readonly [Name in keyof T]: Value<T[Name][0]> };
 
 const view = (data: Uint8Array) => new DataView(data.buffer, data.byteOffset, data.byteLength);
 
@@ -26,20 +26,20 @@ function read(kind: Kind, data: Uint8Array, at: number): number | bigint | Publi
   }
 }
 
-function row<T extends Table>(table: T, data: Uint8Array, base = 0): Row<T> {
+export function row<T extends Table>(table: T, data: Uint8Array, base = 0): Row<T> {
   return Object.fromEntries(Object.entries(table).map(([name, [kind, at]]) => [name, read(kind, data, base + at)])) as Row<T>;
 }
 
 /** Which record the bytes are. Both the length and the magic number must fit. */
-function check(what: string, data: Uint8Array, size: number, magic: string, at = 0): void {
+export function check(what: string, data: Uint8Array, size: number, magic: string, at = 0): void {
   const found = new TextDecoder().decode(data.subarray(at, at + magic.length));
   if (data.length !== size || found !== magic) throw new Error(`not a ${what}: ${data.length} bytes`);
 }
 
 // the pad
 
-export const CONFIG_SIZE = 512;
-export const COIN_SIZE = 704;
+export const CONFIG_SIZE = 544;
+export const COIN_SIZE = 752;
 export const COIN_MAGIC = { offset: 144, text: "plcoin01" };
 
 export const CONFIG = {
@@ -56,17 +56,19 @@ export const CONFIG = {
   y0: ["u64", 256],
   sale: ["u64", 264],
   lp: ["u64", 272],
-  stock: ["u64", 280],
-  feeBps: ["u64", 288],
-  feeVaultBps: ["u64", 296],
-  feeCreatorBps: ["u64", 304],
-  minFee: ["u64", 312],
-  spreadBps: ["u64", 320],
-  spreadCreatorBps: ["u64", 328],
-  spreadProtocolBps: ["u64", 336],
+  out: ["u64", 280],
+  stock: ["u64", 288],
+  feeBps: ["u64", 296],
+  feeVaultBps: ["u64", 304],
+  feeCreatorBps: ["u64", 312],
+  minFee: ["u64", 320],
+  spreadBps: ["u64", 328],
+  spreadCreatorBps: ["u64", 336],
+  spreadProtocolBps: ["u64", 344],
+  ammConfig: ["key", 496],
 } as const;
 
-const TIERS = { offset: 344, size: 48 };
+const TIERS = { offset: 352, size: 48 };
 
 export const TIER = {
   im: ["u64", 0],
@@ -97,7 +99,7 @@ export const COIN = {
   creator: ["key", 192],
   pendingCreator: ["key", 224],
   coinVault: ["key", 256],
-  usdcVault: ["key", 288],
+  solVault: ["key", 288],
   market: ["key", 320],
   maker: ["key", 352],
   older: ["key", 384],
@@ -134,6 +136,12 @@ export const COIN = {
   bump: ["u64", 656],
   handBump: ["u64", 664],
   mark: ["u64", 672],
+  fund: ["u64", 680],
+  relief: ["u64", 688],
+  out: ["u64", 696],
+  aside: ["u64", 704],
+  ended: ["u64", 712],
+  pool: ["key", 720],
 } as const;
 
 export type Coin = Row<typeof COIN>;
@@ -268,6 +276,29 @@ export function decodePortfolio(data: Uint8Array): Portfolio {
   return { ...row(PORTFOLIO, data), positions };
 }
 
+// Raydium
+
+export const POOL_SIZE = 637;
+
+/** A pool whose first token is SOL. Of what is in its vaults the fees for Raydium (`protocol`, `fund`) and the creator are not its own. */
+export const POOL_RECORD = {
+  ammConfig: ["key", 8],
+  status: ["u8", 329],
+  protocolSol: ["u64", 341],
+  protocolCoins: ["u64", 349],
+  fundSol: ["u64", 357],
+  fundCoins: ["u64", 365],
+  creatorSol: ["u64", 397],
+  creatorCoins: ["u64", 405],
+} as const;
+
+export type PoolRecord = Row<typeof POOL_RECORD>;
+
+export function decodePool(data: Uint8Array): PoolRecord {
+  if (data.length !== POOL_SIZE) throw new Error(`not a pool of Raydium: ${data.length} bytes`);
+  return row(POOL_RECORD, data);
+}
+
 // SPL Token and Metaplex
 
 export const TOKEN_ACCOUNT_SIZE = 165;
@@ -288,7 +319,26 @@ export function decodeTokenAccount(data: Uint8Array): TokenAccount {
   return account;
 }
 
-export type Metadata = { readonly mint: PublicKey; readonly name: string; readonly symbol: string; readonly uri: string };
+export type Metadata = {
+  readonly mint: PublicKey;
+  readonly name: string;
+  readonly symbol: string;
+  readonly uri: string;
+  /** false: nobody can change the name, the symbol and the picture any more. */
+  readonly mutable: boolean;
+};
+
+/**
+ * Behind the strings, which end at `at`: 2 bytes of royalty, 1 or 0 for a list of creators, this list with 34 bytes for each, a byte
+ * for the first sale, and then the flag. An account can end earlier. What cannot be read counts as mutable.
+ */
+function isMutable(data: Uint8Array, at: number): boolean {
+  const list = at + 3;
+  if (data[at + 2] === 0) return data[list + 1] !== 0;
+  if (data[at + 2] !== 1 || data.length < list + 4) return true;
+  const creators = view(data).getUint32(list, true);
+  return data[list + 4 + 34 * creators + 1] !== 0;
+}
 
 /** Metaplex pads the three strings with zero bytes. */
 export function decodeMetadata(data: Uint8Array): Metadata {
@@ -300,5 +350,5 @@ export function decodeMetadata(data: Uint8Array): Metadata {
     at += 4 + length;
     return new TextDecoder().decode(bytes).replace(/\0+$/, "");
   };
-  return { mint: new PublicKey(data.slice(33, 65)), name: text(), symbol: text(), uri: text() };
+  return { mint: new PublicKey(data.slice(33, 65)), name: text(), symbol: text(), uri: text(), mutable: isMutable(data, at) };
 }

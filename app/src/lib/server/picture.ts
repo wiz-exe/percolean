@@ -2,6 +2,10 @@
 /// structure of its format has to hold, its size has to be sane, and nothing may follow its end.
 
 const EDGE = 2_048;
+/// Of an animation. A browser draws each of them at the size of the whole picture.
+const FRAMES = 300;
+/// Of a JPEG that gets sharper while it loads. A browser goes over the whole picture for each one, and real files have less than twenty.
+const SCANS = 50;
 
 export interface Picture {
   type: "image/png" | "image/jpeg" | "image/gif" | "image/webp";
@@ -11,6 +15,7 @@ export interface Picture {
 
 const NOT_ONE = "The file is not a PNG, JPEG, GIF or WebP picture.";
 const BROKEN = "The picture is damaged. Export it again and retry.";
+const TOO_MANY = `The picture has more than ${FRAMES} frames.`;
 
 function u32be(b: Uint8Array, i: number): number {
   return ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3];
@@ -37,11 +42,13 @@ function sized(type: Picture["type"], width: number, height: number): Picture | 
   return { type, width, height };
 }
 
-/// Chunks from the signature to IEND, which has to be the last byte.
+/// Chunks from the signature to IEND, which has to be the last byte. An
+/// animation says in front how many frames it has, and has a chunk for each.
 function png(b: Uint8Array): Picture | string {
   if (b.length < 33 || ascii(b, 12, 4) !== "IHDR") return BROKEN;
   const width = u32be(b, 16);
   const height = u32be(b, 20);
+  let frames = 0;
   let at = 8;
   for (;;) {
     if (at + 12 > b.length) return BROKEN;
@@ -49,6 +56,8 @@ function png(b: Uint8Array): Picture | string {
     const type = ascii(b, at + 4, 4);
     const next = at + 12 + len;
     if (next > b.length) return BROKEN;
+    if (type === "fcTL") frames += 1;
+    if (frames > FRAMES || (type === "acTL" && u32be(b, at + 8) > FRAMES)) return TOO_MANY;
     if (type === "IEND") return next === b.length ? sized("image/png", width, height) : BROKEN;
     at = next;
   }
@@ -66,12 +75,15 @@ function skipSubBlocks(b: Uint8Array, at: number): number {
 }
 
 /// Header, screen descriptor and color table, then images and extensions
-/// up to the 0x3B trailer, which has to be the last byte.
+/// up to the 0x3B trailer, which has to be the last byte. Every image has to
+/// lie on the screen, because a browser makes the screen larger for one that
+/// does not.
 function gif(b: Uint8Array): Picture | string {
   if (b.length < 14 || !/^GIF8[79]a$/.test(ascii(b, 0, 6))) return BROKEN;
   const width = u16le(b, 6);
   const height = u16le(b, 8);
   const flags = b[10];
+  let frames = 0;
   let at = 13;
   if (flags & 0x80) at += 3 * (1 << ((flags & 0x07) + 1));
   for (;;) {
@@ -82,6 +94,8 @@ function gif(b: Uint8Array): Picture | string {
       at = skipSubBlocks(b, at + 2);
     } else if (block === 0x2c) {
       if (at + 10 > b.length) return BROKEN;
+      if (u16le(b, at + 1) + u16le(b, at + 5) > width || u16le(b, at + 3) + u16le(b, at + 7) > height) return BROKEN;
+      if (++frames > FRAMES) return TOO_MANY;
       const local = b[at + 9];
       at += 10;
       if (local & 0x80) at += 3 * (1 << ((local & 0x07) + 1));
@@ -94,27 +108,52 @@ function gif(b: Uint8Array): Picture | string {
   }
 }
 
-/// RIFF size has to cover the file exactly; dimensions from the first chunk.
+/// The size that a chunk with pixels names.
+function pixels(b: Uint8Array, at: number): [number, number] | undefined {
+  const type = ascii(b, at, 4);
+  if (type === "VP8L" && b[at + 8] === 0x2f) {
+    const bits = u32le(b, at + 9);
+    return [(bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1];
+  }
+  if (type === "VP8 " && b[at + 11] === 0x9d && b[at + 12] === 0x01 && b[at + 13] === 0x2a) {
+    return [u16le(b, at + 14) & 0x3fff, u16le(b, at + 16) & 0x3fff];
+  }
+  return undefined;
+}
+
+/// RIFF size has to cover the file exactly. The first chunk has either the
+/// pixels, or the size of a canvas for the chunks behind it. A still picture
+/// has to be as large as its canvas.
 function webp(b: Uint8Array): Picture | string {
   if (b.length < 30 || u32le(b, 4) + 8 !== b.length) return BROKEN;
-  const chunk = ascii(b, 12, 4);
-  if (chunk === "VP8X") return sized("image/webp", u24le(b, 24) + 1, u24le(b, 27) + 1);
-  if (chunk === "VP8L") {
-    if (b[20] !== 0x2f) return BROKEN;
-    const bits = u32le(b, 21);
-    return sized("image/webp", (bits & 0x3fff) + 1, ((bits >>> 14) & 0x3fff) + 1);
+  if (ascii(b, 12, 4) !== "VP8X") {
+    const size = pixels(b, 12);
+    return size ? sized("image/webp", ...size) : BROKEN;
   }
-  if (chunk === "VP8 ") {
-    if (b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return BROKEN;
-    return sized("image/webp", u16le(b, 26) & 0x3fff, u16le(b, 28) & 0x3fff);
+  const width = u24le(b, 24) + 1;
+  const height = u24le(b, 27) + 1;
+  let frames = 0;
+  let at = 12;
+  while (at + 8 <= b.length) {
+    const type = ascii(b, at, 4);
+    if (type === "ANMF" && ++frames > FRAMES) return TOO_MANY;
+    if (type === "VP8 " || type === "VP8L") {
+      const size = pixels(b, at);
+      if (size?.[0] !== width || size[1] !== height) return BROKEN;
+    }
+    const len = u32le(b, at + 4);
+    at += 8 + len + (len % 2);
   }
-  return BROKEN;
+  return at === b.length ? sized("image/webp", width, height) : BROKEN;
 }
 
 /// Marker segments up to the first SOF for the dimensions; the file has to
-/// end on EOI.
+/// end on EOI. Among the pixels only a new scan has 0xDA behind 0xFF.
 function jpeg(b: Uint8Array): Picture | string {
   if (b.length < 4 || b[b.length - 2] !== 0xff || b[b.length - 1] !== 0xd9) return BROKEN;
+  let scans = 0;
+  for (let i = 1; i < b.length; i++) if (b[i - 1] === 0xff && b[i] === 0xda) scans += 1;
+  if (scans > SCANS) return BROKEN;
   let at = 2;
   while (at + 4 <= b.length) {
     if (b[at] !== 0xff) return BROKEN;

@@ -15,8 +15,9 @@ if (!PublicKey.isOnCurve(treasury.toBytes())) throw new Error(`${wallet} is not 
 
 mkdirSync(KEYS, { recursive: true, mode: 0o700 });
 for (const name of KEY_NAMES) {
+  if (existsSync(keyFile(name))) continue;
   // wx: never over a key that is there
-  if (!existsSync(keyFile(name))) writeFileSync(keyFile(name), JSON.stringify([...Keypair.generate().secretKey]), { flag: "wx", mode: 0o600 });
+  writeFileSync(keyFile(name), JSON.stringify([...Keypair.generate().secretKey]), { flag: "wx", mode: 0o600 });
 }
 const [pad, core, deployer, keeper] = KEY_NAMES.map((name) => readKey(name).publicKey.toBase58()) as [string, string, string, string];
 const network = readNetwork();

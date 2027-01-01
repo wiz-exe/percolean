@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Starts our own solana-test-validator in WSL. Both programs and Metaplex Token Metadata are there from the first block.
+# Starts our own solana-test-validator in WSL. Both programs, Metaplex Token Metadata and Raydium are there from the first block.
 #
 #   wsl -d Ubuntu -u root bash scripts/local/up        goes on with the chain that is there, or begins one
 #   wsl -d Ubuntu -u root bash scripts/local/up new    deletes that chain and begins a new one with the programs in build/
@@ -10,6 +10,10 @@ export PATH="/root/.local/share/solana/install/active_release/bin:$PATH"
 cd "$(dirname "$0")/../.."
 home=/root/percolean ledger=/root/percolean/ledger pidfile=/root/percolean/validator.pid
 metaplex=metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s
+# Raydium's program for pools, the record with the fees of our pools, and the account that gets its price for a pool
+raydium=CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C
+amm_config=9UQpPzgjju8DhHGcdnGDuXck4VGnHzGhRxT2NmEr6aS8
+amm_fees=DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8
 
 of() { sed -n "s/^ *\"$1\": \"\([^\"]*\)\".*/\1/p" networks/local.json; }
 stop() { echo "$*" >&2; exit 1; }
@@ -32,6 +36,8 @@ else
     solana --config /dev/null program dump --url https://api.mainnet-beta.solana.com "$metaplex" build/metaplex.so
   sha256sum --check --status <<< "31f0a627dba051a938de650464e55cc5397a4be0fd496929c1f9cf02fe5e9011  build/metaplex.so" ||
     stop "build/metaplex.so is not the program of mainnet. Delete it, and it is read again."
+  [ -f build/raydium/program.so ] && [ -f build/raydium/config.json ] && [ -f build/raydium/fees.json ] ||
+    stop "Raydium is missing in build/raydium. This reads it from mainnet: node scripts/raydium.ts"
   [ "${1:-}" != new ] || rm -rf /root/percolean/ledger
   mkdir -p "$home"
   [ -d "$ledger" ] || sha256sum build/percolean_core.so build/percolean_pad.so > "$home/programs.sha256"
@@ -51,6 +57,8 @@ if ! running; then
     --upgradeable-program "$(of core)" build/percolean_core.so none \
     --upgradeable-program "$(of pad)" build/percolean_pad.so none \
     --upgradeable-program "$metaplex" build/metaplex.so none \
+    --upgradeable-program "$raydium" build/raydium/program.so none \
+    --account "$amm_config" build/raydium/config.json --account "$amm_fees" build/raydium/fees.json \
     > "$home/validator.log" 2>&1 < /dev/null &
   echo $! > "$pidfile"
 fi

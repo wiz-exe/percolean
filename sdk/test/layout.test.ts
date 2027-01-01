@@ -32,8 +32,9 @@ test("addresses", () => {
   const { config, dex, coreVault } = network;
   assert.deepEqual([at.config, at.dex, at.coreVault], [config, dex, coreVault]);
   assert.ok(addresses.length > 0);
-  for (const { user, salt, minted, portfolio, tokens, metadata, mint, ...places } of addresses) {
+  for (const { user, salt, minted, portfolio, tokens, metadata, mint, poolPlaces, ...places } of addresses) {
     assert.deepEqual(at.of(mint!), { mint, ...places });
+    assert.deepEqual(at.poolPlaces(mint!), poolPlaces);
     assert.deepEqual(at.mint(user!, salt), minted);
     assert.deepEqual([at.portfolio(user!), at.tokens(user!, mint!), at.metadata(mint!)], [portfolio, tokens, metadata]);
   }

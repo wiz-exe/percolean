@@ -5,10 +5,11 @@
  * `{ error }`, with a number or name for `explain`. `slippageBps` is how much worse than the quote the result may be.
  */
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
-import { type Addresses, NOBODY } from "./addresses.ts";
+import { type Addresses, NOBODY, SOL_MINT } from "./addresses.ts";
 import * as core from "./core.ts";
-import { need, refresh, withWithdrawal } from "./engine.ts";
-import { ACTIVE, type Config } from "./layout.ts";
+import { max, min, need, refresh, under, withWithdrawal } from "./engine.ts";
+import { ACTIVE, type Config, PORTFOLIO_SIZE, TOKEN_ACCOUNT_SIZE } from "./layout.ts";
+import * as math from "./math.ts";
 import {
   type Account,
   BPS,
@@ -24,21 +25,36 @@ import {
   isYoung,
   newCoin,
   quoteBuy,
-  quoteSell,
+  quoteSale,
   quoteTrade,
   sizeIn,
+  withBack,
   worstPrice,
 } from "./math.ts";
 import * as pad from "./pad.ts";
+import { type RaydiumPool, collectFees } from "./raydium.ts";
 import type { Desk, Trader } from "./read.ts";
-import { type Names, createMetadata, createTokens } from "./tokens.ts";
+import { type Names, createMetadata, createTokens, unwrap, wrap } from "./tokens.ts";
+import { MOST_BYTES, bytesOf } from "./transaction.ts";
 
-export type Action = { readonly instructions: TransactionInstruction[] };
+export type Action = {
+  readonly instructions: TransactionInstruction[];
+  /**
+   * Transactions that have to be confirmed one after the other before `instructions` are sent, as `sendAction` does it. Only somebody
+   * in many coins has them, if several of these had no price for days: all new prices together do not fit into one transaction.
+   */
+  readonly first?: readonly TransactionInstruction[][];
+};
 
 /** What Token answers if there is not enough in an account. */
-const NOT_ENOUGH = 1;
+export const NOT_ENOUGH = 1;
+/** The pad takes no mint whose address is not above the one of SOL: only then SOL is the first token on Raydium. */
+const BAD_MINT = 1009;
 /** What Core answers if there is no position. */
 const NO_POSITION = 125;
+/** The programs would pay into the token account at the user's address, whoever owns it by now. */
+export const FOREIGN = "ForeignAccount";
+export const isForeign = ({ foreign }: Desk | Trader, mint: PublicKey) => foreign.some((one) => one.equals(mint));
 
 /** The result, or the refusal as an exception for the `attempt` around it. */
 function sure<T>(result: T | Refused): T {
@@ -46,20 +62,62 @@ function sure<T>(result: T | Refused): T {
   return result as T;
 }
 
-const less = (n: bigint, slippageBps: bigint) => (n * (BPS - slippageBps)) / BPS;
+export const less = (n: bigint, slippageBps: bigint) => (n * (BPS - slippageBps)) / BPS;
 const hasMarket = (state: CoinState) => !state.coin.market.equals(NOBODY) && !state.coin.maker.equals(NOBODY);
+
+/** What an account of this size must hold on mainnet, in lamports. */
+export const rentOf = (size: number) => (BigInt(size) + 128n) * 2_575n;
+/** 0.001 SOL stays in the wallet: for the fee of the network, and because an account with less than `rentOf(0)` cannot pay one. */
+const FOR_NETWORK = 1_000_000n;
+
+/**
+ * Refused if the wallet has not enough for `pays` lamports, for the accounts that are made on the way, or for the network, with the names
+ * that Solana has for it. An account for SOL counts too, although it is closed again.
+ */
+export function afford({ lamports }: Trader, pays: bigint, sizes: readonly number[]): void {
+  const rent = sizes.reduce((sum, size) => sum + rentOf(size), 0n);
+  need(lamports >= pays, "InsufficientFunds");
+  need(lamports >= pays + rent, "InsufficientFundsForRent");
+  need(lamports >= pays + rent + FOR_NETWORK, "InsufficientFundsForFee");
+}
+
+/** How much can leave the wallet when accounts of these sizes are made. */
+export function spendable({ lamports }: Trader, sizes: readonly number[]): bigint {
+  return sizes.reduce((left, size) => under(left, rentOf(size)), under(lamports, FOR_NETWORK));
+}
+
+/** What a token account adds to these sizes: nothing if it is there already. */
+const ifNew = (held: bigint | null) => (held === null ? [TOKEN_ACCOUNT_SIZE] : []);
+const sizesToDeposit = ({ wrapped, exists }: Trader) => [...ifNew(wrapped), ...(exists ? [] : [PORTFOLIO_SIZE])];
+
+/** What the wallet can spend at most on coins, with the fee. On Raydium the SOL needs an account of its own for a moment. */
+export function mostToBuy({ trader, coins, raydium }: Desk): bigint {
+  return spendable(trader, [...ifNew(coins), ...(raydium ? ifNew(trader.wrapped) : [])]);
+}
+export const mostToDeposit = (trader: Trader) => spendable(trader, sizesToDeposit(trader));
 
 // launch
 
-/** `salt`: 32 random bytes, from which the address of the mint follows. `firstBuy`: money for the curve, the fee comes on top. */
+/** `salt`: as from `freshSalt`, the address of the mint follows from it. `firstBuy`: money for the curve, the fee comes on top. */
 export type LaunchOrder = { creator: PublicKey; salt: Uint8Array; tier: number; firstBuy?: bigint } & Names;
 export type Launch = Action & { readonly mint: PublicKey; readonly quote: BuyQuote | null };
+
+const canLaunch = (mint: PublicKey) => mint.toBytes()[0]! > SOL_MINT.toBytes()[0]!;
+
+/** 32 random bytes with which the creator can launch. One of 37 is no good. */
+export function freshSalt(at: Addresses, creator: PublicKey, random = (bytes: Uint8Array) => crypto.getRandomValues(bytes)): Uint8Array {
+  for (;;) {
+    const salt = random(new Uint8Array(32));
+    if (canLaunch(at.mint(creator, salt))) return salt;
+  }
+}
 
 /** Mint, name, coin and market in one transaction. Nobody can buy before the creator's own first buy, so it has no slippage. */
 export function launch(at: Addresses, config: Config, order: LaunchOrder): Launch | Refused {
   return attempt(() => {
     const { creator, salt, tier, firstBuy = 0n } = order;
     const mint = at.mint(creator, salt);
+    need(canLaunch(mint), BAD_MINT);
     const state = newCoin(at, config, tier, { mint, creator });
     const quote = firstBuy > 0n ? sure(quoteBuy(state, firstBuy)) : null;
     const instructions = [
@@ -69,9 +127,8 @@ export function launch(at: Addresses, config: Config, order: LaunchOrder): Launc
       pad.open(at, { payer: creator, mint }),
     ];
     if (quote) {
-      const [usdc, coins] = [at.tokens(creator, at.quoteMint), at.tokens(creator, mint)];
       instructions.push(createTokens(at, { owner: creator, mint }));
-      instructions.push(pad.buy(at, { user: creator, mint, usdc, coins, amount: firstBuy, least: quote.out }));
+      instructions.push(pad.buy(at, { user: creator, mint, coins: at.tokens(creator, mint), amount: firstBuy, least: quote.out }));
     }
     return { instructions, mint, quote };
   });
@@ -80,58 +137,70 @@ export function launch(at: Addresses, config: Config, order: LaunchOrder): Launc
 // spot
 
 export type SpotOrder = { readonly amount: bigint; readonly slippageBps: bigint };
+/**
+ * `move`: the config, if the buy that ends the sale is to take the coin to Raydium in the same transaction. If the network refuses that,
+ * for whatever reason, send the buy without it: it can have too many steps if somebody has sent lamports to the new addresses.
+ */
+export type BuyOrder = SpotOrder & { readonly move?: Config };
 
-/** `amount` is the money for the curve: `amountFor` finds it for a sum with the fee. `least` coins come out, or nothing happens. */
-export function buy(at: Addresses, desk: Desk, order: SpotOrder): (Action & { quote: BuyQuote; least: bigint }) | Refused {
+/** The pool on Raydium. `payer` pays for two accounts of the coin's mover first, and gets more than that back. */
+function moving(at: Addresses, { ammConfig }: Config, mint: PublicKey, payer: PublicKey): TransactionInstruction[] {
+  const owner = at.of(mint).mover;
+  const made = [SOL_MINT, mint].map((one) => createTokens(at, { owner, mint: one, payer }));
+  return [...made, pad.migrate(at, { payer, mint, ammConfig })];
+}
+
+/**
+ * `amount` is the money for the curve: `amountFor` finds it for a sum with the fee. `least` coins come out, or nothing happens. `moves`:
+ * the coin goes to Raydium behind this buy. Then there is no room for a `tend`, and the next one comes from somebody else.
+ */
+export function buy(at: Addresses, desk: Desk, order: BuyOrder): (Action & { quote: BuyQuote; least: bigint; moves: boolean }) | Refused {
   return attempt(() => {
     const { state, trader } = desk;
-    const { user, usdc } = trader;
+    const { user } = trader;
     const mint = state.coin.mint;
+    need(!isForeign(desk, mint), FOREIGN);
     const quote = sure(quoteBuy(state, order.amount));
-    need((usdc ?? 0n) >= quote.pays, NOT_ENOUGH);
+    afford(trader, quote.pays, ifNew(desk.coins));
     const least = less(quote.out, order.slippageBps);
-    const accounts = { usdc: at.tokens(user, at.quoteMint), coins: at.tokens(user, mint) };
+    // the sale can end before this buy comes, and then the rest of `amount` would go into the pool
+    const amount = quote.last ? min(order.amount, (quote.used * (BPS + order.slippageBps)) / BPS) : order.amount;
     const instructions = desk.coins === null ? [createTokens(at, { owner: user, mint })] : [];
-    instructions.push(pad.buy(at, { user, mint, ...accounts, amount: order.amount, least }));
-    if (hasMarket(state)) instructions.push(pad.tend(at, { mint }));
-    return { instructions, quote, least };
+    instructions.push(pad.buy(at, { user, mint, coins: at.tokens(user, mint), amount, least }));
+    const sizes = [...ifNew(desk.coins), TOKEN_ACCOUNT_SIZE, TOKEN_ACCOUNT_SIZE];
+    const moves = quote.last && order.move !== undefined && spendable(trader, sizes) >= quote.pays;
+    if (moves) instructions.push(...moving(at, order.move, mint, user));
+    else if (hasMarket(state)) instructions.push(pad.tend(at, { mint }));
+    return { instructions, quote, least, moves };
   });
 }
 
 /** The vault's money back out of Core, in front of what it could not pay else. */
-function broughtBack(at: Addresses, before: CoinState): Action & { state: CoinState } {
-  const { state, tends } = sure(bringBack(before));
-  return { state, instructions: tends.map((back) => pad.tend(at, { mint: state.coin.mint, back })) };
-}
+const broughtBack = (at: Addresses, { coin: { mint } }: CoinState, tends: readonly boolean[]) => {
+  return tends.map((back) => pad.tend(at, { mint, back }));
+};
 
 /** `amount` coins. If the vault's money is out as collateral, a `tend` in front brings it back. `least` is what is paid out. */
 export function sell(at: Addresses, desk: Desk, order: SpotOrder): (Action & { quote: SellQuote; least: bigint }) | Refused {
   return attempt(() => {
     const { state, trader } = desk;
-    const { user, usdc } = trader;
+    const { user } = trader;
     const mint = state.coin.mint;
     need((desk.coins ?? 0n) >= order.amount, NOT_ENOUGH);
-    const instructions = usdc === null ? [createTokens(at, { owner: user, mint: at.quoteMint })] : [];
-    let quote = quoteSell(state, order.amount);
-    if ("error" in quote && hasMarket(state)) {
-      const brought = broughtBack(at, state);
-      quote = quoteSell(brought.state, order.amount);
-      instructions.push(...brought.instructions);
-    }
-    const sold = sure(quote);
-    const least = less(sold.paid, order.slippageBps);
-    const accounts = { usdc: at.tokens(user, at.quoteMint), coins: at.tokens(user, mint) };
-    instructions.push(pad.sell(at, { user, mint, ...accounts, amount: order.amount, least }));
+    const { quote, tends } = sure(quoteSale(state, order.amount));
+    const least = less(quote.paid, order.slippageBps);
+    const instructions = broughtBack(at, state, tends);
+    instructions.push(pad.sell(at, { user, mint, coins: at.tokens(user, mint), amount: order.amount, least }));
     if (hasMarket(state)) instructions.push(pad.tend(at, { mint }));
-    return { instructions, quote: sold, least };
+    return { instructions, quote, least };
   });
 }
 
 // longs and shorts
 
 /**
- * Core takes no price that is older than maxStaleness, days. Such a market of the user gets a new one in the same transaction. It
- * is the same as before if nobody has traded the coin since, and so the quote assumes it.
+ * Core takes no price that is older than maxStaleness, days. Such a market of the user gets a new one in the same transaction, or just
+ * before it. It is the same as before if nobody has traded the coin since, and so the quote assumes it.
  */
 function awake(at: Addresses, trader: Trader, traded?: bigint): { account: Account; tends: TransactionInstruction[] } {
   const markets = new Map(trader.account.markets);
@@ -144,11 +213,27 @@ function awake(at: Addresses, trader: Trader, traded?: bigint): { account: Accou
   return { account: { portfolio: trader.account.portfolio, markets }, tends };
 }
 
+/** The `tends` in the same transaction, or in front of it if that is too large. It has to fit without a lookup table. */
+function behind(user: PublicKey, tends: TransactionInstruction[], instructions: TransactionInstruction[]): Action {
+  const fits = (some: TransactionInstruction[]) => bytesOf(some, user) <= MOST_BYTES;
+  const all = [...tends, ...instructions];
+  if (fits(all)) return { instructions: all };
+  const first: TransactionInstruction[][] = [];
+  for (const one of tends) {
+    const last = first.at(-1);
+    if (last && fits([...last, one])) last.push(one);
+    else first.push([one]);
+  }
+  return { first, instructions };
+}
+
 function payIn(at: Addresses, trader: Trader, amount: bigint): TransactionInstruction[] {
-  const { user, usdc, exists } = trader;
-  need((usdc ?? 0n) >= amount, NOT_ENOUGH);
-  const pay = core.deposit(at, { portfolio: at.portfolio(user), signer: user, from: at.tokens(user, at.quoteMint), amount });
-  return exists ? [pay] : [pad.openPortfolio(at, { user }), pay];
+  const { user, wrapped, exists } = trader;
+  need(!isForeign(trader, SOL_MINT), FOREIGN);
+  afford(trader, amount, sizesToDeposit(trader));
+  const pay = core.deposit(at, { portfolio: at.portfolio(user), signer: user, from: at.tokens(user, SOL_MINT), amount });
+  const instructions = [...wrap(at, { user, wrapped, amount }), pay, ...unwrap(at, { user, wrapped, amount: 0n })];
+  return exists ? instructions : [pad.openPortfolio(at, { user }), ...instructions];
 }
 
 export type TradeOrder = Omit<Trade, "limit"> & { readonly slippageBps: bigint };
@@ -168,12 +253,12 @@ export function trade(at: Addresses, desk: Desk, order: TradeOrder): (Action & {
     const limit = worstPrice(quote.price, buys, order.slippageBps);
     const markets = core.marketsOf([account.portfolio], { marketId, market });
     const instructions = deposit > 0n ? payIn(at, trader, deposit) : [];
-    instructions.push(...tends, pad.tend(at, { mint }));
+    instructions.push(pad.tend(at, { mint }));
     if (account.portfolio.positions.some((p) => p.marketId !== marketId)) {
       instructions.push(core.refresh(at, { portfolio: at.portfolio(user), markets: core.marketsOf([account.portfolio]) }));
     }
     instructions.push(core.trade(at, { user, mint, order: { buys, reduce, limit, quantity: quote.quantity }, markets }));
-    return { instructions, quote, limit };
+    return { ...behind(user, tends, instructions), quote, limit };
   });
 }
 
@@ -191,19 +276,24 @@ export function deposit(at: Addresses, trader: Trader, amount: bigint): Action |
   return attempt(() => ({ instructions: payIn(at, trader, amount) }));
 }
 
-/** Pays free money back into the wallet: at most `withdrawableOf(trader.account)`. */
+/**
+ * Pays free money back into the wallet: at most `withdrawableOf(trader.account)`. If there is no token account for SOL, the wallet has to
+ * have the rent of one for a moment.
+ */
 export function withdraw(at: Addresses, trader: Trader, amount: bigint): Action | Refused {
   return attempt(() => {
-    const { user, usdc } = trader;
+    const { user, wrapped } = trader;
+    need(!isForeign(trader, SOL_MINT), FOREIGN);
+    need(wrapped !== null || trader.lamports >= rentOf(TOKEN_ACCOUNT_SIZE), "InsufficientFundsForRent");
     const { account, tends } = awake(at, trader);
     withWithdrawal(refresh(account.portfolio, account.markets).portfolio, amount);
     const portfolio = at.portfolio(user);
     const markets = core.marketsOf([account.portfolio]);
-    const to = at.tokens(user, at.quoteMint);
-    const instructions = usdc === null ? [createTokens(at, { owner: user, mint: at.quoteMint })] : [];
-    if (markets.length > 0) instructions.push(...tends, core.refresh(at, { portfolio, markets }));
-    instructions.push(core.withdraw(at, { portfolio, owner: user, to, amount, markets }));
-    return { instructions };
+    const instructions = wrap(at, { user, wrapped, amount: 0n });
+    if (markets.length > 0) instructions.push(core.refresh(at, { portfolio, markets }));
+    instructions.push(core.withdraw(at, { portfolio, owner: user, to: at.tokens(user, SOL_MINT), amount, markets }));
+    instructions.push(...unwrap(at, { user, wrapped, amount }));
+    return behind(user, tends, instructions);
   });
 }
 
@@ -211,30 +301,78 @@ export function withdraw(at: Addresses, trader: Trader, amount: bigint): Action 
 
 export type Claim = Action & { readonly amount: bigint };
 
-function claim(at: Addresses, state: CoinState, who: "creator" | "protocol", pay: TransactionInstruction): Claim | Refused {
+/**
+ * What waits on Raydium comes into the vault: first Raydium pays the coin's mover, then the pad takes it from him. The first time `payer`
+ * pays for the mover's token account.
+ */
+function collected(at: Addresses, before: CoinState, pool: RaydiumPool | null, payer: PublicKey): Action & { state: CoinState } {
+  const amount = pool ? pool.creatorFees + pool.collected : 0n;
+  if (!pool || amount === 0n) return { state: before, instructions: [] };
+  const { mint, ammConfig } = pool;
+  const paid = pool.creatorFees > 0n ? [collectFees(at, { payer, mint, ammConfig })] : [];
+  return { state: sure(math.collect(before, amount)), instructions: [...paid, pad.collect(at, { mint })] };
+}
+
+/** Everything that the creator or the protocol can get now, in one transaction that `payer` signs. */
+function claim(
+  at: Addresses,
+  before: CoinState,
+  who: "creator" | "protocol",
+  raydium: RaydiumPool | null,
+  payer: PublicKey,
+  pay: TransactionInstruction,
+): Claim | Refused {
   return attempt(() => {
+    const { state, instructions } = collected(at, before, raydium, payer);
     const owed = who === "creator" ? state.coin.creatorOwed : state.coin.protocolOwed;
     const now = claimable(state)[who];
     // the money can be out as collateral
-    const brought = now < owed && hasMarket(state) ? broughtBack(at, state) : null;
+    const brought = now < owed && hasMarket(state) ? sure(bringBack(state)) : null;
     const then = brought ? claimable(brought.state)[who] : now;
-    const helps = brought !== null && then > now;
-    need(helps || now > 0n, 1007);
-    return helps ? { instructions: [...brought.instructions, pay], amount: then } : { instructions: [pay], amount: now };
+    const tends = brought && then > now ? broughtBack(at, state, brought.tends) : [];
+    need(then > 0n || now > 0n, 1007);
+    return { instructions: [...instructions, ...tends, pay], amount: max(now, then) };
   });
 }
 
-/** The creator's share of all fees, into his wallet. It can be less than what he is owed while the vault's money is needed. */
-export function claimCreator(at: Addresses, state: CoinState, trader: Trader): Claim | Refused {
-  const { user, usdc } = trader;
-  const { creator, mint } = state.coin;
-  if (!creator.equals(user)) return { error: 1005 };
-  const claimed = claim(at, state, "creator", pad.claimCreator(at, { creator, mint, to: at.tokens(user, at.quoteMint) }));
-  if (usdc === null && !("error" in claimed)) claimed.instructions.unshift(createTokens(at, { owner: user, mint: at.quoteMint }));
-  return claimed;
+/**
+ * The creator's share of all fees, into his wallet. Those that wait on Raydium come with it if his part of them is more than the rent of
+ * the mover's token account, which he may have to pay, and if he has the SOL for it. It can be less than what he is owed while the vault's
+ * money is needed.
+ */
+export function claimCreator(at: Addresses, state: CoinState, trader: Trader, raydium: RaydiumPool | null): Claim | Refused {
+  const { creator, mint, feeCreatorBps } = state.coin;
+  if (!creator.equals(trader.user)) return { error: 1005 };
+  const part = raydium ? ((raydium.creatorFees + raydium.collected) * feeCreatorBps) / BPS : 0n;
+  const pool = part > rentOf(TOKEN_ACCOUNT_SIZE) && spendable(trader, [TOKEN_ACCOUNT_SIZE]) > 0n ? raydium : null;
+  return claim(at, state, "creator", pool, creator, pad.claimCreator(at, { creator, mint }));
 }
 
 /** The protocol's share, into the treasury of the config. Anybody may send it. */
-export function claimProtocol(at: Addresses, state: CoinState, treasury: PublicKey): Claim | Refused {
-  return claim(at, state, "protocol", pad.claimProtocol(at, { mint: state.coin.mint, treasury }));
+export function claimProtocol(
+  at: Addresses,
+  state: CoinState,
+  { treasury }: Config,
+  raydium: RaydiumPool | null,
+  payer: PublicKey,
+): Claim | Refused {
+  return claim(at, state, "protocol", raydium, payer, pad.claimProtocol(at, { mint: state.coin.mint, treasury }));
+}
+
+// the way to Raydium
+
+/** After the sale: the pool on Raydium. Anybody may send it, and the vault pays him 0.01 SOL more than it costs. */
+export function migrate(at: Addresses, config: Config, state: CoinState, payer: PublicKey): Action | Refused {
+  return attempt(() => {
+    const { tends } = sure(withBack(state, (now) => math.migrate(at, now)));
+    return { instructions: [...broughtBack(at, state, tends), ...moving(at, config, state.coin.mint, payer)] };
+  });
+}
+
+/** If Raydium takes no pool for a week: a part of what waits for it goes into the coin's own pool. Anybody may send it. */
+export function keep(at: Addresses, state: CoinState): Action | Refused {
+  return attempt(() => {
+    sure(math.keep(state));
+    return { instructions: [pad.keep(at, { mint: state.coin.mint })] };
+  });
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { memo, useEffect, useId, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { type Cell, crackOf, type Plate as Painting, plateOf } from "@/lib/plate";
 
 /// What a plate says besides its painting. All shares are from 0 to 1.
@@ -28,14 +28,45 @@ function painting(address: string): Painting {
 }
 
 const RIM = 95.6;
-const at = (radius: number, angle: number) => `${(radius * Math.sin(angle)).toFixed(2)} ${(-radius * Math.cos(angle)).toFixed(2)}`;
+const at = (radius: number, angle: number) => {
+  return `${(radius * Math.sin(angle)).toFixed(2)} ${(-radius * Math.cos(angle)).toFixed(2)}`;
+};
 const arc = (radius: number, from: number, to: number) =>
   `M${at(radius, from)}A${radius} ${radius} 0 ${Math.abs(to - from) > Math.PI ? 1 : 0} ${to > from ? 1 : 0} ${at(radius, to)}`;
 /// Something that is open stays visible, however small.
 const reach = (share: number) => 0.045 + (Math.PI - 0.09) * Math.min(1, Math.max(share, 0.02));
 
+const AGAIN = 60_000; // ms
+const TRIES = 5;
+
+/// Whether the picture can be shown, and what to do when it cannot be loaded. It is tried again after a minute, because a gateway or a
+/// network can be away for a while. What went wrong belongs to one picture, so that a new one gets its own chance.
+function useTries(picture?: string): [isShown: boolean, onError: () => void] {
+  const [failure, setFailure] = useState<{ picture?: string; times: number; waits: boolean }>();
+  const last = failure?.picture === picture ? failure : undefined;
+  useEffect(() => {
+    if (!last?.waits || last.times >= TRIES) return;
+    const timer = setTimeout(() => setFailure({ ...last, waits: false }), AGAIN);
+    return () => clearTimeout(timer);
+  }, [last]);
+  return [picture !== undefined && !last?.waits, () => setFailure({ picture, times: (last?.times ?? 0) + 1, waits: true })];
+}
+
 /// The plate of a coin, as wide as its place. Without an address it is still plain white.
-export const Plate = memo(function Plate({ address, symbol = "", picture, sold, longs = 0, shorts = 0, closed, gilt = sold >= 1, fresh, label, children, className = "" }: PlateState & {
+export const Plate = memo(function Plate({
+  address,
+  symbol = "",
+  picture,
+  sold,
+  longs = 0,
+  shorts = 0,
+  closed,
+  gilt = sold >= 1,
+  fresh,
+  label,
+  children,
+  className = "",
+}: PlateState & {
   address?: string;
   symbol?: string;
   picture?: string;
@@ -47,8 +78,7 @@ export const Plate = memo(function Plate({ address, symbol = "", picture, sold, 
   children?: ReactNode;
   className?: string;
 }) {
-  // Remembered for this address, so that a new picture gets its own chance.
-  const [broken, setBroken] = useState<string>();
+  const [isShown, onError] = useTries(picture);
   const [there, setThere] = useState<string>();
   const id = useId();
   const seams = useMemo(() => (closed && address ? crackOf(address) : undefined), [closed, address]);
@@ -89,8 +119,8 @@ export const Plate = memo(function Plate({ address, symbol = "", picture, sold, 
       <span className="plate-well">
         <span className="plate-print">
           <span aria-hidden>{symbol.slice(0, 2)}</span>
-          {picture && broken !== picture && (
-            // Pictures come from anywhere, so Next does not process them.
+          {isShown && (
+            // Pictures come from this site's own routes, checked and small, so Next does not process them.
             // eslint-disable-next-line @next/next/no-img-element
             <img
               src={picture}
@@ -100,7 +130,7 @@ export const Plate = memo(function Plate({ address, symbol = "", picture, sold, 
               referrerPolicy="no-referrer"
               data-there={there === picture || undefined}
               onLoad={() => setThere(picture)}
-              onError={() => setBroken(picture)}
+              onError={onError}
             />
           )}
         </span>
@@ -130,7 +160,9 @@ function Painted({ plate, id, sold }: { plate: Painting; id: string; sold: numbe
     />
   );
   const all = Array.from({ length: sectors }, (_, i) => i);
-  const part = (radius: number, share: number) => ({ strokeDasharray: `${(2 * Math.PI * radius * share).toFixed(2)} 700`, transform: "rotate(-90)" });
+  const part = (radius: number, share: number) => {
+    return { strokeDasharray: `${(2 * Math.PI * radius * share).toFixed(2)} 700`, transform: "rotate(-90)" };
+  };
   return (
     <>
       <defs>
@@ -145,8 +177,10 @@ function Painted({ plate, id, sold }: { plate: Painting; id: string; sold: numbe
         </g>
       )}
       <g className="plate-paint">
-        {band && done > 0 && <circle r={band[0]} fill="none" stroke="var(--line)" strokeWidth={band[1]} {...part(band[0], done / sectors)} />}
-        {sold > 0 && rings.map(([r, width]) => <circle key={r} r={r} fill="none" stroke="var(--line)" strokeWidth={width} {...part(r, sold)} />)}
+        <g fill="none" stroke="var(--line)">
+          {band && done > 0 && <circle r={band[0]} strokeWidth={band[1]} {...part(band[0], done / sectors)} />}
+          {sold > 0 && rings.map(([r, width]) => <circle key={r} r={r} strokeWidth={width} {...part(r, sold)} />)}
+        </g>
         {all.slice(0, done).map(sector)}
       </g>
     </>

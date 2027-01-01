@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { exact, parseAmount } from "@/lib/format";
+import { parseCoins, parseSol, plainCoins, plainSol } from "@/lib/format";
 import { useStored } from "./hooks";
 import { ButtonText, Sent } from "./Sent";
 import { IDLE, isBusy, type Receipt, type Sending } from "./types";
@@ -11,7 +11,7 @@ export type Action = "buy" | "sell" | "long" | "short";
 
 export interface Order {
   action: Action;
-  /// Coins to sell. Otherwise USDC: what a buy costs with its fee, or the margin of a long or a short.
+  /// Coins to sell. Otherwise lamports: what a buy costs with its fee, or the margin of a long or a short.
   amount: bigint;
   /// Only for a long and a short.
   leverage: number;
@@ -30,12 +30,27 @@ const ACTIONS = [
   { value: "long", label: "Long", tone: "up" },
   { value: "short", label: "Short", tone: "down" },
 ] as const;
-const DOLLARS = [10, 50, 100];
+/// SOL for a buy, and for the margin of a long or a short.
+const SUMS = { spot: ["0.1", "0.5", "1"], perp: ["0.01", "0.05", "0.1"] };
 const SHARES = [25, 50, 100];
 const SLIPPAGES = [50, 100, 200, 500];
 
 /// Spot and perp trades of one coin: one amount, one button. `quote` answers at once from numbers that the page has already read.
-export function TradePanel({ symbol, leverage: most, connected, connecting, onConnect, funds, max, quote, sending = IDLE, onClear, onSend, start = "buy" }: {
+export function TradePanel({
+  symbol,
+  leverage: most,
+  connected,
+  connecting,
+  onConnect,
+  funds,
+  max,
+  apart,
+  quote,
+  sending = IDLE,
+  onClear,
+  onSend,
+  start = "buy",
+}: {
   symbol: string;
   /// The coin's highest leverage.
   leverage: number;
@@ -46,6 +61,8 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
   funds: (action: Action) => string | undefined;
   /// The largest amount for this action. Undefined while unknown.
   max: (action: Action, leverage: number) => bigint | undefined;
+  /// That the price for longs and shorts is not the coin's, and why it stands still if it does.
+  apart?: string;
   quote: (order: Order) => Quote;
   sending?: Sending;
   /// The user begins something new, so the result of the last order can go.
@@ -62,11 +79,12 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
 
   const perp = action === "long" || action === "short";
   const leverage = Math.min(chosen, most);
-  const amount = parseAmount(text);
+  const amount = (action === "sell" ? parseCoins : parseSol)(text);
   const answer = useMemo(
     () => (amount === undefined ? undefined : quote({ action, amount, leverage, slippage })),
     [quote, action, amount, leverage, slippage],
   );
+  const offer = answer?.offer;
   const limit = connected ? max(action, leverage) : undefined;
   const busy = isBusy(sending);
   const up = action === "buy" || action === "long";
@@ -74,7 +92,7 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
   const have = connected ? funds(action) : undefined;
 
   function pick(next: Action) {
-    // Dollars and coins are different units, so the number does not move between them.
+    // SOL and coins are different units, so the number does not move between them.
     if ((next === "sell") !== (action === "sell")) setText("");
     setAction(next);
     onClear?.();
@@ -100,7 +118,7 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
         <label htmlFor="amount" className="font-semibold">
           {perp ? "Margin" : "Amount"}
         </label>
-        {have && <span className="num truncate text-ink-3">{have}</span>}
+        {have && <span className="num text-right text-ink-3">{have}</span>}
       </div>
       <div className="relative">
         <input
@@ -110,11 +128,12 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
           value={text}
           placeholder="0"
           disabled={busy}
+          aria-invalid={amount === undefined && /[1-9]/.test(text)}
           onChange={(e) => setText(e.target.value.replace(/[^\d.,]/g, ""))}
-          className={`${INPUT} num h-14 pr-20 font-semibold ${text.length > 13 ? "text-[1.375rem]" : text.length > 9 ? "text-[1.75rem]" : "text-[2.125rem]"}`}
+          className={`${INPUT} num h-14 pr-20 font-semibold ${sizeOf(text)}`}
         />
         <span className="pointer-events-none absolute bottom-3 right-0 max-w-[4.5rem] truncate text-ink-3">
-          {action === "sell" ? symbol : "USDC"}
+          {action === "sell" ? symbol : "SOL"}
         </span>
       </div>
       <div className="mt-3 grid grid-cols-4 gap-2">
@@ -124,7 +143,7 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
                 key={share}
                 type="button"
                 disabled={busy || !limit}
-                onClick={() => limit && setText(plain((limit * BigInt(share)) / 100n))}
+                onClick={() => limit && setText(plainCoins((limit * BigInt(share)) / 100n))}
                 className={`${BUTTON.small} num px-1 ${share === 100 ? "col-span-2" : ""}`}
               >
                 {share}%
@@ -132,12 +151,17 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
             ))
           : (
             <>
-              {DOLLARS.map((d) => (
-                <button key={d} type="button" disabled={busy} onClick={() => setText(String(d))} className={`${BUTTON.small} num px-1`}>
-                  ${d}
+              {SUMS[perp ? "perp" : "spot"].map((sum) => (
+                <button key={sum} type="button" disabled={busy} onClick={() => setText(sum)} className={`${BUTTON.small} num px-1`}>
+                  {sum}
                 </button>
               ))}
-              <button type="button" disabled={busy || !limit} onClick={() => limit && setText(plain(limit))} className={`${BUTTON.small} px-1`}>
+              <button
+                type="button"
+                disabled={busy || !limit}
+                onClick={() => limit && setText(plainSol(limit))}
+                className={`${BUTTON.small} px-1`}
+              >
                 Max
               </button>
             </>
@@ -154,6 +178,7 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
           disabled={busy}
         />
       )}
+      {perp && apart && <p className="mt-4 text-[0.9375rem] leading-snug text-ink-2">{apart}</p>}
 
       {answer && answer.lines.length > 0 && (
         <div className="mt-4">
@@ -162,7 +187,18 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
           ))}
         </div>
       )}
+      {answer?.route && <p className="mt-2 text-[0.9375rem] leading-snug text-ink-3">{answer.route}</p>}
       {answer?.note && <p className="mt-2 text-[0.9375rem] leading-snug text-warn">{answer.note}</p>}
+      {offer && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => setText((action === "sell" ? plainCoins : plainSol)(offer.amount))}
+          className={`${BUTTON.small} num mt-2`}
+        >
+          {offer.label}
+        </button>
+      )}
 
       <button
         type="submit"
@@ -193,5 +229,5 @@ export function TradePanel({ symbol, leverage: most, connected, connecting, onCo
   );
 }
 
-/// An amount as text for the input, without commas.
-const plain = (n: bigint) => exact(n).replaceAll(",", "");
+/// A long number still has to fit into the field.
+const sizeOf = (text: string) => (text.length > 13 ? "text-[1.375rem]" : text.length > 9 ? "text-[1.75rem]" : "text-[2.125rem]");

@@ -27,6 +27,17 @@ export function pack(...parts: readonly (number | bigint | Uint8Array)[]): Uint8
   return out;
 }
 
+const DIGITS = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/** How Solana writes signatures, and the bytes that a filter looks for. A `PublicKey` does this for 32 bytes only. */
+export function base58(bytes: Uint8Array): string {
+  let number = bytes.reduce((sum, byte) => sum * 256n + BigInt(byte), 0n);
+  let digits = "";
+  for (; number > 0n; number /= 58n) digits = DIGITS[Number(number % 58n)] + digits;
+  const zeros = bytes.findIndex((byte) => byte !== 0);
+  return "1".repeat(zeros < 0 ? bytes.length : zeros) + digits;
+}
+
 /** web3.js types the data as a Buffer of node, and takes any Uint8Array. */
 export function call(programId: PublicKey, keys: AccountMeta[], data: Uint8Array): TransactionInstruction {
   return new TransactionInstruction({ programId, keys, data: data as TransactionInstruction["data"] });

@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { ticks } from "@/lib/candles";
-import { compactDollars } from "@/lib/format";
+import { figure } from "@/lib/format";
 import { useWidth } from "./hooks";
 import { INTERVALS, type Candle, type Interval } from "./types";
 import { Tabs } from "./ui";
@@ -15,14 +15,19 @@ export interface Level {
 }
 
 const HEIGHT = 340;
-const AXIS = 62; // for the prices, at the right
+const AXIS = 62; // for the values, at the right
 const TOP = 12;
 const BOTTOM = 28; // for the times
 const VOLUME = 44;
 const NARROWEST = 9; // pixels for a candle, so that hollow and filled ones differ
 const LENGTHS = (Object.keys(INTERVALS) as Interval[]).map((i) => ({ value: i, label: i }));
 
-const money = (value: number) => compactDollars(BigInt(Math.round(value * 1e6)));
+/// Writes values in SOL with the same decimals, as many as these marks need: 27.5, 28.0, 28.5. `more` is for values between the marks.
+function writerFor(marks: readonly number[], more = 0): (value: number) => string {
+  const digits = Math.max(0, ...marks.map((mark) => String(mark).split(".")[1]?.length ?? 0)) + more;
+  return (value) => value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+const traded = (sol: number) => figure(BigInt(Math.round(sol * 1e9)));
 
 function clock(time: number, interval: Interval, long = false): string {
   const day = { month: "short", day: "numeric" } as const;
@@ -33,7 +38,7 @@ function clock(time: number, interval: Interval, long = false): string {
 /// Candles of what all coins are worth, painted in cobalt as everything on a plate: a rising one is hollow, a falling one is
 /// filled. Pointer or arrow keys read one candle.
 export function PriceChart({ candles, interval, onInterval, levels = [], waiting }: {
-  /// In dollars, oldest first.
+  /// In SOL, oldest first.
   candles: Candle[];
   interval: Interval;
   onInterval: (interval: Interval) => void;
@@ -71,6 +76,9 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
   const x = (i: number) => (i + 0.5) * slot;
   const read = at !== undefined && at < shown.length ? shown[at] : undefined;
   const near = levels.filter((l) => range && l.value >= range.low && l.value <= range.high);
+  const marks = range ? ticks(range.low, range.high) : [];
+  const [write, fine] = [writerFor(marks), writerFor(marks, 1)];
+  const label = range && `Value of all coins in SOL, ${shown.length} candles of ${interval}, now ${fine(shown.at(-1)!.close)}.`;
 
   return (
     <div>
@@ -79,11 +87,11 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
           {read && (
             <>
               <span className="mr-3">{clock(read.time, interval, true)}</span>
-              <Read name="Open" value={money(read.open)} />
-              <Read name="High" value={money(read.high)} />
-              <Read name="Low" value={money(read.low)} />
-              <Read name="Close" value={money(read.close)} />
-              <Read name="Traded" value={money(read.volume)} />
+              <Read name="Open" value={fine(read.open)} />
+              <Read name="High" value={fine(read.high)} />
+              <Read name="Low" value={fine(read.low)} />
+              <Read name="Close" value={fine(read.close)} />
+              <Read name="Traded" value={traded(read.volume)} />
             </>
           )}
         </p>
@@ -107,7 +115,7 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
             height={HEIGHT}
             role="img"
             tabIndex={0}
-            aria-label={`Value of all coins, ${shown.length} candles of ${interval}, now ${money(shown[shown.length - 1].close)}. The arrow keys read single candles.`}
+            aria-label={`${label} The arrow keys read single candles.`}
             className="block touch-pan-y select-none"
             onPointerMove={(e) => {
               const i = Math.floor((e.clientX - e.currentTarget.getBoundingClientRect().left) / slot);
@@ -124,16 +132,19 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
               e.preventDefault();
             }}
           >
-            {ticks(range.low, range.high).map((value) => (
+            {marks.map((value) => (
               <g key={value}>
                 <line x1={0} x2={plot} y1={y(value)} y2={y(value)} stroke="var(--color-line)" />
                 {near.every((l) => Math.abs(y(l.value) - y(value)) > 15) && (
                   <text x={plot + 8} y={y(value) + 4} className="num fill-ink-3 text-[13px]">
-                    {money(value)}
+                    {write(value)}
                   </text>
                 )}
               </g>
             ))}
+            <text x={width} y={HEIGHT - 6} textAnchor="end" className="fill-ink-3 text-[13px]">
+              SOL
+            </text>
             {read && <line x1={x(at!)} x2={x(at!)} y1={TOP} y2={floor} stroke="var(--color-line-strong)" />}
             {shown.map((c, i) => {
               const up = c.close >= c.open;
@@ -141,13 +152,13 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
               const height = Math.max(y(Math.min(c.open, c.close)) - top, 0);
               const middle = Math.round(x(i));
               const left = middle - body / 2;
-              const volume = range.volume > 0 ? (c.volume / range.volume) * VOLUME : 0;
+              const volume = c.volume > 0 ? Math.max((c.volume / range.volume) * VOLUME, 1) : 0;
               return (
                 <g key={c.time}>
-                  {volume > 0 && <rect x={left} y={floor - Math.max(volume, 1)} width={body} height={Math.max(volume, 1)} fill="var(--color-pale)" />}
+                  {volume > 0 && <rect x={left} y={floor - volume} width={body} height={volume} fill="var(--color-pale)" />}
                   <line x1={middle} x2={middle} y1={y(c.high)} y2={y(c.low)} stroke="var(--color-cobalt)" strokeWidth={1.25} />
                   {height < 1.5 ? (
-                    <line x1={left} x2={left + body} y1={top + height / 2} y2={top + height / 2} stroke="var(--color-cobalt)" strokeWidth={1.5} />
+                    <path d={`M${left} ${top + height / 2}h${body}`} stroke="var(--color-cobalt)" strokeWidth={1.5} />
                   ) : (
                     <rect
                       x={left + 0.6}
@@ -168,11 +179,19 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
               return (
                 <g key={l.name}>
                   <line x1={0} x2={plot} y1={y(l.value)} y2={y(l.value)} stroke={color} strokeWidth={1.5} strokeDasharray="6 4" />
-                  <text x={4} y={y(l.value) - 6} fill={color} stroke="var(--color-wall)" strokeWidth={4} paintOrder="stroke" className="text-[13px] font-semibold">
+                  <text
+                    x={4}
+                    y={y(l.value) - 6}
+                    fill={color}
+                    stroke="var(--color-wall)"
+                    strokeWidth={4}
+                    paintOrder="stroke"
+                    className="text-[13px] font-semibold"
+                  >
                     {l.name}
                   </text>
                   <text x={plot + 8} y={y(l.value) + 4} fill={color} className="num text-[13px] font-semibold">
-                    {money(l.value)}
+                    {fine(l.value)}
                   </text>
                 </g>
               );
@@ -180,7 +199,13 @@ export function PriceChart({ candles, interval, onInterval, levels = [], waiting
             {[0, Math.floor(shown.length / 2), shown.length - 1]
               .filter((i, n, all) => all.indexOf(i) === n && (n === 0 || (i - all[n - 1]) * slot > 60))
               .map((i, n) => (
-                <text key={i} x={n === 0 ? 0 : x(i)} y={HEIGHT - 6} textAnchor={n === 0 ? "start" : "middle"} className="num fill-ink-3 text-[13px]">
+                <text
+                  key={i}
+                  x={n === 0 ? 0 : x(i)}
+                  y={HEIGHT - 6}
+                  textAnchor={n === 0 ? "start" : "middle"}
+                  className="num fill-ink-3 text-[13px]"
+                >
                   {clock(shown[i].time, interval)}
                 </text>
               ))}

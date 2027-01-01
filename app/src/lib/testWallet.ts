@@ -4,7 +4,8 @@ import { Keypair, type PublicKey, type Transaction, type VersionedTransaction } 
 const PLACE = "percolean:test-wallet";
 const ICON =
   "data:image/svg+xml;base64," +
-  "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHBhdGggZmlsbD0iI2ZmYTk0ZCIgZD0iTTAgMGgzMnYzMkgweiIvPjxwYXRoIGZpbGw9IiMwYTBiMGMiIGQ9Ik03IDloMTh2NEgxOHYxMWgtNFYxM0g3eiIvPjwvc3ZnPg==";
+  "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHBhdGggZmlsbD0iI2ZmYTk0ZCIgZD0i" +
+  "TTAgMGgzMnYzMkgweiIvPjxwYXRoIGZpbGw9IiMwYTBiMGMiIGQ9Ik03IDloMTh2NEgxOHYxMWgtNFYxM0g3eiIvPjwvc3ZnPg==";
 
 /// A wallet inside the page, listed on the local chain only: nobody needs an extension to try the site. The key is made in this
 /// browser, stays in it, and signs without asking. It must never hold real money.

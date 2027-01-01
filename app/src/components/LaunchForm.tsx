@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { parseAmount } from "@/lib/format";
+import { parseSol } from "@/lib/format";
 import { checkText, DESCRIPTION_LETTERS, EMPTY, type CoinText } from "@/lib/launch";
 import { PictureField } from "./PictureField";
 import { ButtonText, Sent } from "./Sent";
@@ -13,12 +13,38 @@ export interface LaunchOrder {
   picture: Blob;
   /// 0, 1 or 2.
   tier: number;
-  /// USDC with the fee, 0 for none.
+  /// Lamports with the fee, 0 for none.
   firstBuy: bigint;
 }
 
+/// What a launch costs and gives.
+export interface Costs {
+  lines: ReceiptLine[];
+  /// All that leaves the wallet, as far as it is known.
+  pays: bigint;
+  /// Why there can be no first buy of this size.
+  problem?: string;
+}
+
+const HELP =
+  "You buy before anybody else, in the same transaction. The money on the curve also backs the first longs and shorts: " +
+  "the more there is, the more of them fit.";
+
 /// The form on the left, the plate that comes out of it on the right.
-export function LaunchForm({ closed, tiers, plate, onOther, connected, connecting, onConnect, wallet, receipt, sending = IDLE, onLaunch, children }: {
+export function LaunchForm({
+  closed,
+  tiers,
+  plate,
+  onOther,
+  connected,
+  connecting,
+  onConnect,
+  wallet,
+  costsOf,
+  sending = IDLE,
+  onLaunch,
+  children,
+}: {
   /// Why nobody can launch now.
   closed?: string;
   /// The leverage of each tier, for example 2, 3, 5.
@@ -30,10 +56,9 @@ export function LaunchForm({ closed, tiers, plate, onOther, connected, connectin
   connected: boolean;
   connecting?: boolean;
   onConnect: () => void;
-  /// USDC in the wallet, if known.
+  /// Lamports in the wallet, if known.
   wallet?: bigint;
-  /// What this launch costs and gives.
-  receipt: (tier: number, firstBuy: bigint) => ReceiptLine[];
+  costsOf: (tier: number, firstBuy: bigint) => Costs;
   sending?: Sending;
   onLaunch: (order: LaunchOrder) => Promise<void>;
   /// Stands under the plate.
@@ -48,16 +73,19 @@ export function LaunchForm({ closed, tiers, plate, onOther, connected, connectin
   const busy = isBusy(sending);
 
   const checked = checkText(text);
-  const firstBuy = first.trim() ? parseAmount(first) : 0n;
+  const firstBuy = first.trim() ? parseSol(first) : 0n;
+  const costs = costsOf(tier, firstBuy ?? 0n);
   const problem = !picture
     ? "Add a picture"
     : "problem" in checked
       ? checked.problem
       : firstBuy === undefined
-        ? "Enter the first buy in dollars"
-        : wallet !== undefined && firstBuy > wallet
-          ? "Not enough USDC for the first buy"
-          : undefined;
+        ? "Enter the first buy in SOL"
+        : (costs.problem ?? (wallet !== undefined && costs.pays > wallet ? "Not enough SOL" : undefined));
+
+  const name = text.name.trim();
+  const note = text.description ? `${text.description.length} of ${DESCRIPTION_LETTERS}` : undefined;
+  const button = closed ?? (!connected ? (connecting ? "Connecting" : "Connect wallet") : tried && problem ? problem : "Launch");
 
   const input = (key: keyof CoinText, rest: React.InputHTMLAttributes<HTMLInputElement> = {}) => (
     <input
@@ -87,8 +115,16 @@ export function LaunchForm({ closed, tiers, plate, onOther, connected, connectin
     >
       <div className="lg:sticky lg:top-24 lg:order-last">
         <div className="mx-auto w-64 text-center lg:w-auto lg:px-6">
-          <PictureField plate={plate} url={picture?.url} disabled={busy} missing={tried && !picture} onPicture={(blob, url) => setPicture({ blob, url })} />
-          <p className={`mt-5 text-balance break-words font-display text-[2rem] leading-[1.1] ${text.name.trim() ? "" : "text-line-strong"}`}>{text.name.trim() || "Name"}</p>
+          <PictureField
+            plate={plate}
+            url={picture?.url}
+            disabled={busy}
+            missing={tried && !picture}
+            onPicture={(blob, url) => setPicture({ blob, url })}
+          />
+          <p className={`mt-5 text-balance break-words font-display text-[2rem] leading-[1.1] ${name ? "" : "text-line-strong"}`}>
+            {name || "Name"}
+          </p>
           {onOther && (
             <button type="button" onClick={onOther} disabled={busy} className={`${BUTTON.small} mt-3`}>
               Another pattern
@@ -106,7 +142,7 @@ export function LaunchForm({ closed, tiers, plate, onOther, connected, connectin
             {input("symbol", { maxLength: 10, className: `${INPUT} h-11 text-[1.25rem] uppercase` })}
           </Field>
         </div>
-        <Field label="Description" htmlFor="description" optional note={text.description ? `${text.description.length} of ${DESCRIPTION_LETTERS}` : undefined}>
+        <Field label="Description" htmlFor="description" optional note={note}>
           <textarea
             id="description"
             rows={2}
@@ -136,14 +172,21 @@ export function LaunchForm({ closed, tiers, plate, onOther, connected, connectin
         )}
 
         <Field label="Leverage" help="The most that somebody can long or short with. It cannot be changed later.">
-          <Choice label="Leverage" className="mt-2 max-w-xs" options={tiers.map((x, i) => ({ value: i, label: `${x}x` }))} value={tier} onChange={setTier} disabled={busy} />
+          <Choice
+            label="Leverage"
+            className="mt-2 max-w-xs"
+            options={tiers.map((x, i) => ({ value: i, label: `${x}x` }))}
+            value={tier}
+            onChange={setTier}
+            disabled={busy}
+          />
         </Field>
 
         <Field
           label="First buy"
           htmlFor="first"
           optional
-          help="You buy before anybody else, in the same transaction. The money on the curve also backs the first longs and shorts: without a buy nobody can open one yet."
+          help={HELP}
         >
           <div className="relative">
             <input
@@ -156,19 +199,23 @@ export function LaunchForm({ closed, tiers, plate, onOther, connected, connectin
               onChange={(e) => setFirst(e.target.value.replace(/[^\d.,]/g, ""))}
               className={`${INPUT} num h-12 pr-16 text-[1.625rem] font-semibold`}
             />
-            <span className="pointer-events-none absolute bottom-2.5 right-0 text-ink-3">USDC</span>
+            <span className="pointer-events-none absolute bottom-2.5 right-0 text-ink-3">SOL</span>
           </div>
         </Field>
 
         <div>
-          {receipt(tier, firstBuy ?? 0n).map((l) => (
+          {costs.lines.map((l) => (
             <Line key={l.name} {...l} />
           ))}
         </div>
 
         <div>
-          <button type="submit" disabled={!!closed || busy || connecting || (connected && tried && !!problem)} className={`${BUTTON.primary} h-12 w-full text-[1.0625rem]`}>
-            <ButtonText sending={sending}>{closed ?? (!connected ? (connecting ? "Connecting" : "Connect wallet") : tried && problem ? problem : "Launch")}</ButtonText>
+          <button
+            type="submit"
+            disabled={!!closed || busy || connecting || (connected && tried && !!problem)}
+            className={`${BUTTON.primary} h-12 w-full text-[1.0625rem]`}
+          >
+            <ButtonText sending={sending}>{button}</ButtonText>
           </button>
           <Sent sending={sending} className="mt-3" />
         </div>

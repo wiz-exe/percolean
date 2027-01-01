@@ -11,7 +11,7 @@ instructions, and says in advance what the program will compute.
 
 Field names are those of Records.lean. The records, errors and operations are listed in docs/CORE.md.
 
-Units: money in base units of the collateral token (USDC: 10^-6 dollars), sizes in size units (10^6 are one contract),
+Units: money in base units of the collateral token (lamports for wrapped SOL), sizes in size units (10^6 are one contract),
 prices in base units of collateral for one contract, rates in basis points. All integers, little endian.
 """
 from __future__ import annotations
@@ -409,7 +409,7 @@ class Core:
     # setting up
 
     def init_dex(self, payer: Pubkey, allow_freeze: bool) -> Instruction:
-        """0. `allow_freeze` must be true for a mint with a freeze authority, as USDC has. The payer pays for the vault."""
+        """0. `allow_freeze` must be true for a mint with a freeze authority. The payer pays for the vault."""
         return self._ix(Op.INIT_DEX, [_ws(self.dex), _ws(payer), _r(self.mint), _w(self.vault), _r(TOKEN_PROGRAM),
                                       _r(SYSTEM_PROGRAM)], bytes([allow_freeze]))
 

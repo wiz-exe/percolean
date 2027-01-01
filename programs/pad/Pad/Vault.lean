@@ -3,7 +3,7 @@ import Pad.Spot
 
 /-! # The vault's money and the price for Core (SPEC 6.9)
 
-The accounts of `tend`, by place: 0 coin, 1 market, 2 maker (the vault's portfolio), 3 hand, 4 usdc vault, 5 dex,
+The accounts of `tend`, by place: 0 coin, 1 market, 2 maker (the vault's portfolio), 3 hand, 4 SOL vault, 5 dex,
 6 quote mint, 7 Core's vault, 8 Token, 9 Core. In all functions here `d` is the coin's data, `m` the market's and `p` the
 portfolio's; `m` or `p` is 0 if there is none. -/
 set_option autoImplicit false
@@ -19,7 +19,7 @@ open LeanSVM.CPI Kit
   storeU8 data 0 op
   storeU64 data 1 v
 
-/- Core's ops 6, 24, 25 and 21: money between the USDC vault and the account at `place`, signed by the coin account. -/
+/- Core's ops 6, 24, 25 and 21: money between the SOL vault and the account at `place`, signed by the coin account. -/
 @[noinline] def moveMoney (accs d place : UInt64) (op : UInt8) (amount : UInt64) : SolanaM Unit := do
   let data ← room
   opWith data op amount
@@ -75,12 +75,15 @@ open LeanSVM.CPI Kit
   return (0, 0)
 
 /- The coin's numbers become Core's. If longs were closed there because they were broke, the vault sells the coins it
-held for them. -/
+held for them. If it was shorts, it buys coins back. When the market has ended it does that for all net shorts at once: Core gives it the
+last price for them, whatever the curve does. -/
 @[noinline] def sync (d m p : Ptr) : SolanaM Unit := do
   let (short, long) ← position m p
+  let still := if (← isLive m) == 1 then long else 0
   releaseCoins d (minus (← loadU64 d Coin.netLong) short)
+  takeBack d (minus (← loadU64 d Coin.netShort) still)
   storeU64 d Coin.netLong short
-  storeU64 d Coin.netShort long
+  storeU64 d Coin.netShort still
   if m == 0 then
     zeroWords d Coin.longs 2
   else
@@ -102,16 +105,17 @@ from Core, and a price that waits for money would use up the slot. -/
   let last ← loadU64 m Market.lastSlot
   let slot ← getClockSlot
   if back == 1 || slot ≤ last then return (mark, 0)
-  let next ← nextPrice (← loadU64 d Coin.x) (← loadU64 d Coin.y) mark (← loadU64 m Market.maxMove) (slot - last)
-    (← inUse m)
+  let exit ← exitPrice (← loadU64 d Coin.x) (← loadU64 d Coin.y) (← loadU64 d Coin.netLong) (← loadU64 d Coin.netShort)
+  let next ← nextPrice exit mark (← loadU64 m Market.maxMove) (slot - last) (← inUse m)
   return (next, 1)
 
 /-! ## Steps 3 and 4: money for Core -/
 
-/- What the USDC vault must keep: the fees that are owed, and the part of the claim that always stays, or the whole claim if
-`back` is 1. -/
+/- What the SOL vault must keep: the fees that are owed, what waits for Raydium, and the part of the claim that always stays, or the whole
+claim if `back` is 1. -/
 @[noinline] def keepNow (d back : UInt64) : SolanaM UInt64 := do
-  let owed ← checkedAdd64 (← loadU64 d Coin.creatorOwed) (← loadU64 d Coin.protocolOwed)
+  let fees ← checkedAdd64 (← loadU64 d Coin.creatorOwed) (← loadU64 d Coin.protocolOwed)
+  let owed ← checkedAdd64 fees (← loadU64 d Coin.aside)
   let claim ← claimNow d
   let kept ← keptOf claim
   checkedAdd64 owed (if back == 1 then claim else kept)
@@ -126,23 +130,24 @@ from Core, and a price that waits for money would use up the slot. -/
   let keep ← keepNow d back
   return minus keep (← tokensIn (← account accs 4))
 
-/- The least amount that is worth a transfer. -/
-abbrev leastMove : UInt64 := 50000
-
-/- What the market's buffer should have. One dollar is there before the first position opens. -/
+/- What the market's buffer should have. 0.01 SOL are there before the first position opens. -/
 @[noinline] def bufferNow (d m top : UInt64) : SolanaM UInt64 := do
-  if (← inUse m) == 0 then return 1000000
+  if (← inUse m) == 0 then return firstMoney
   bufferFor (larger (← loadU64 m Market.oiLong) (← loadU64 m Market.oiShort)) top (← loadU64 d Coin.step)
-    (← loadU64 d Coin.x)
+    (← loadU64 d Coin.x) (← loadU64 d Coin.im)
 
-/- The market's buffer pays what broke positions cannot pay. If one of them empties it the market ends. -/
+/- The market's buffer pays what broke positions cannot pay. If one of them empties it the market ends. It is filled from the fund only,
+and that has nothing but fees and the first 0.01 SOL: so the curve's money pays no more than these, no matter how many go broke. -/
 @[noinline] def fundBuffer (accs d m top back : UInt64) : SolanaM Unit := do
   if back == 1 && (← inUse m) == 0 then return ()
   let there ← loadU64 m Market.buffer
   let want ← bufferNow d m top
   if there < want then
-    let a := lesser (want + want / 2 - there) (← spareNow accs d)
-    if leastMove ≤ a then moveMoney accs d 1 24 a
+    let fund ← loadU64 d Coin.fund
+    let a := lesser (lesser (want + want / 2 - there) fund) (← spareNow accs d)
+    if leastMove ≤ a then
+      storeU64 d Coin.fund (fund - a)
+      moveMoney accs d 1 24 a
 
 /- What the vault's portfolio is worth: its money, less what its position lost and Core has not booked yet. -/
 @[noinline] def equityNow (m p : Ptr) : SolanaM UInt64 := do
@@ -159,7 +164,7 @@ abbrev leastMove : UInt64 := 50000
 
 /- What it should have. -/
 @[noinline] def targetNow (d top : UInt64) : SolanaM UInt64 := do
-  let limit ← limitOf (← loadU64 d Coin.y) (← loadU64 d Coin.yEnd) (← loadU64 d Coin.lp)
+  let limit ← limitOf (← loadU64 d Coin.x) (← loadU64 d Coin.y) (← loadU64 d Coin.lp) top
     (larger (← loadU64 d Coin.maxLong) (← loadU64 d Coin.maxShort))
   let size ← value (larger (← bothNow d) limit) top
   targetOf size (← loadU64 d Coin.im)
@@ -179,7 +184,7 @@ abbrev leastMove : UInt64 := 50000
 /- 1 if the move to `next` has to wait for the longs of the users, or for losers who have not paid. -/
 @[noinline] def mustWait (d m p mark next : UInt64) : SolanaM UInt64 := do
   let x ← loadU64 d Coin.x
-  if (← tooLarge (← loadU64 d Coin.longs) mark next x) == 1 then return 1
+  if (← tooLarge (← loadU64 d Coin.longs) mark next x (← loadU64 d Coin.y)) == 1 then return 1
   let debt := minus (← loadU64 m Market.owed) (← loadU64 m Market.pool)
   tooEarly (← loadU64 d Coin.netLong) (← loadU64 d Coin.netShort) mark next x (← loadU64 p Portfolio.pnl) debt
 
@@ -224,7 +229,7 @@ new positions on a side that has units but no contract. -/
 /-! ## Steps 8 and 9: money back -/
 
 /- How much comes back from the vault's portfolio. While the market is open the initial margin of the larger side of the users
-stays, so that the other side can always close. -/
+stays, so that Core refuses no closing of the other side because the vault lacks money. -/
 @[noinline] def surplus (accs d m p back : UInt64) : SolanaM UInt64 := do
   let capital ← loadU64 p Portfolio.capital
   let place ← hasPlace m p
@@ -270,17 +275,28 @@ position, and else what the buffer has too much. -/
   if used == 0 then return lesser there (← missingNow accs d back)
   bufferAbove d m there
 
-/- The market's two pots: the buffer, and what Core has left over. -/
+/- The market's two pots: the buffer, and what Core has left over. What comes back from the buffer may go there again. -/
 @[noinline] def emptyPots (accs d m back : UInt64) : SolanaM Unit := do
   let a ← bufferBack accs d m back
   let status ← loadU8 m Market.status
-  if a != 0 && (status == 2 || leastMove ≤ a) then moveMoney accs d 1 25 a
+  if a != 0 && (status == 2 || leastMove ≤ a) then
+    moveMoney accs d 1 25 a
+    storeU64 d Coin.fund (← checkedAdd64 (← loadU64 d Coin.fund) a)
   if (← loadU64 m Market.reward) != 0 then moveMoney accs d 1 21 0
+
+/- The fund keeps no more than what the buffer has less than `insuredOf`, and `relief` no more than a thousandth of `x`. The rest of the
+fees stays with the vault for good. -/
+@[noinline] def trimFund (d m : UInt64) : SolanaM Unit := do
+  let there ← if m == 0 then pure 0 else loadU64 m Market.buffer
+  let x ← loadU64 d Coin.x
+  let most ← insuredOf x (← loadU64 d Coin.im)
+  storeU64 d Coin.fund (lesser (← loadU64 d Coin.fund) (minus most there))
+  storeU64 d Coin.relief (lesser (← loadU64 d Coin.relief) (x / 1000))
 
 /-! ## The instruction -/
 
 /- Steps 3 and 4. Returns 1 if money went into the vault's portfolio. -/
-@[noinline] def fund (accs d m p back top : UInt64) : SolanaM UInt64 := do
+@[noinline] def fundBoth (accs d m p back top : UInt64) : SolanaM UInt64 := do
   fundBuffer accs d m top back
   if back == 1 || p == 0 then return 0
   fundMaker accs d m p top
@@ -289,7 +305,7 @@ position, and else what the buffer has too much. -/
 @[noinline] def keepUp (accs d m p back : UInt64) : SolanaM UInt64 := do
   if (← isLive m) == 0 then return 0
   let (next, new) ← aim d m back
-  let went ← fund accs d m p back (larger (← loadU64 m Market.mark) next)
+  let went ← fundBoth accs d m p back (larger (← loadU64 m Market.mark) next)
   if new == 1 then setPrice accs d m p next
   return went
 
@@ -299,7 +315,7 @@ price. -/
   let d ← coinData (← account accs 0) prog
   requireStored (d + Coin.market) (← account accs 1)
   requireStored (d + Coin.maker) (← account accs 2)
-  requireStored (d + Coin.usdcVault) (← account accs 4)
+  requireStored (d + Coin.solVault) (← account accs 4)
   requireCore (← account accs 9)
   let back := (← loadU8 ix 1).toUInt64
   SolanaM.require (back ≤ 1) E.call
@@ -311,5 +327,6 @@ price. -/
     if (← hasPlace m p) == 1 then settle accs m p
     if went == 0 then bringBack accs d m p back
   if m != 0 then emptyPots accs d m back
+  trimFund d m
 
 end Pad

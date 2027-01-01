@@ -17,11 +17,20 @@ export type Program = "pad" | "core";
 const NOT_COMPUTED: Record<Program, readonly number[]> = { pad: [0, 1, 3, 4, 5, 12, 13], core: [14, 19, 27] };
 export const isComputed = (program: Program, op: number) => !NOT_COMPUTED[program].includes(op);
 
+/** What a pool on Raydium costs the coin: Raydium's price, the rent of six accounts, and 0.01 SOL for the one who sends it. */
+const POOL_COST = 150_000_000n + (5_929n + 128n) * 2_575n + 10_000_000n;
+
+/** An order, and the coin and the user in front of it. */
+type Ordered = { order: sdk.Trade; coin: sdk.CoinState; user: sdk.Account };
+
 export class Replay {
   bank: Bank;
   events: bigint[][] = [];
-  /** What each `tend` did, and the market in front of it. */
-  readonly tends: (sdk.Tended & { market: sdk.Market | null; asksBack: boolean })[] = [];
+  /** Every order for a long or a short, and those of them that were filled. */
+  readonly orders: Ordered[] = [];
+  readonly fills: (Ordered & { quote: sdk.TradeQuote })[] = [];
+  /** What each `tend` did, and the coin in front of it. */
+  readonly tends: (sdk.Tended & { before: sdk.CoinState; asksBack: boolean })[] = [];
   /** The address of each portfolio in `bank.folios`. */
   readonly #folios: readonly string[];
 
@@ -75,6 +84,7 @@ export class Replay {
         const buy = ok(sdk.quoteBuy(this.bank.coins[n]!, u64(1), u64(9)));
         this.#setCoin(n, buy.state);
         this.events.push([buy.last ? 104n : 102n, buy.used, buy.out, buy.state.coin.x, buy.state.coin.y]);
+        if (buy.kept > 0n) this.events.push([112n, 0n, buy.kept, 0n, 0n]);
         break;
       }
       case "pad 7": {
@@ -87,11 +97,11 @@ export class Replay {
       }
       case "pad 8": {
         const n = coinAt(0);
-        const { market } = this.bank.coins[n]!;
+        const before = this.bank.coins[n]!;
         const asksBack = data[1] === 1;
-        const done = ok(sdk.tend(this.bank.coins[n]!, asksBack));
+        const done = ok(sdk.tend(before, asksBack));
         const { state, price } = done;
-        this.tends.push({ ...done, market, asksBack });
+        this.tends.push({ ...done, before, asksBack });
         this.#setCoin(n, state);
         if (price) this.events.push([109n, price.next, price.exact, state.coin.x, state.coin.y]);
         break;
@@ -107,6 +117,32 @@ export class Replay {
         const after = ok(sdk.claim(before, creator ? "creator" : "protocol"));
         this.#setCoin(n, after);
         this.events.push([creator ? 110n : 111n, before.cash - after.cash, 0n, 0n, 0n]);
+        break;
+      }
+      case "pad 14": {
+        const n = coinAt(1);
+        const before = this.bank.coins[n]!;
+        this.#setCoin(n, ok(sdk.migrate(at, before)));
+        this.events.push([113n, before.coin.aside - POOL_COST, before.coin.out, POOL_COST, 0n]);
+        break;
+      }
+      case "pad 15": {
+        const n = coinAt(0);
+        const before = this.bank.coins[n]!;
+        const amount = this.bank.waits[n]!;
+        const after = ok(sdk.collect(before, amount));
+        this.#setCoin(n, after);
+        this.bank = { ...this.bank, waits: this.bank.waits.with(n, 0n) };
+        this.events.push([114n, amount, after.coin.creatorOwed - before.coin.creatorOwed, 0n, 0n]);
+        break;
+      }
+      case "pad 16": {
+        const n = coinAt(0);
+        const { coin: old } = this.bank.coins[n]!;
+        const after = ok(sdk.keep(this.bank.coins[n]!));
+        this.#setCoin(n, after);
+        const { x, y, aside, out } = after.coin;
+        this.events.push([115n, old.aside - aside, old.out - out, x, y]);
         break;
       }
       case "core 6":
@@ -159,11 +195,14 @@ export class Replay {
         const line = keys.slice(7).findIndex((_, k) => u64(1 + 18 * k + 2) > 0n);
         const [reduce, buys] = [data[1 + 18 * line] === 1, data[2 + 18 * line] === 1];
         const order = { reduce, buys, quantity: u64(3 + 18 * line), limit: u64(11 + 18 * line) };
-        const done = ok(sdk.quoteFill(this.bank.coins[n]!, { portfolio: this.#folio(key(1)), markets: this.#markets() }, order));
-        this.#setCoin(n, done.state);
-        this.#setFolio(key(1), done.account.portfolio);
-        const { x, y } = done.state.coin;
-        this.events.push([105n + (buys ? 0n : 1n) + (reduce ? 2n : 0n), done.quantity, done.price, x, y]);
+        const ordered = { order, coin: this.bank.coins[n]!, user: { portfolio: this.#folio(key(1)), markets: this.#markets() } };
+        this.orders.push(ordered);
+        const quote = ok(sdk.quoteFill(ordered.coin, ordered.user, order));
+        this.fills.push({ ...ordered, quote });
+        this.#setCoin(n, quote.state);
+        this.#setFolio(key(1), quote.account.portfolio);
+        const { x, y } = quote.state.coin;
+        this.events.push([105n + (buys ? 0n : 1n) + (reduce ? 2n : 0n), quote.quantity, quote.price, x, y]);
         break;
       }
       case "core 26": {

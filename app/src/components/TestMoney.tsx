@@ -6,17 +6,25 @@ import { NETWORK, NETWORK_NOTE } from "@/lib/network";
 import { LINK } from "./ui";
 import { useAccount } from "./Wallet";
 
+const TEXTS = {
+  idle: "Get 100 test SOL",
+  busy: "Sending",
+  done: "Get 100 more",
+  failed: "The local chain did not answer. Try again",
+};
+
 /// The strip under the header on a chain without real money. On the local chain it also gives test money.
 export function TestMoney() {
   const { address } = useAccount();
   const client = useQueryClient();
-  const [state, setState] = useState<"idle" | "busy" | "done" | "failed">("idle");
+  const [state, setState] = useState<keyof typeof TEXTS>("idle");
   if (!NETWORK_NOTE) return null;
 
   async function get() {
     setState("busy");
     try {
-      const answer = await fetch("/api/faucet", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ address }) });
+      const headers = { "content-type": "application/json" };
+      const answer = await fetch("/api/faucet", { method: "POST", headers, body: JSON.stringify({ address }) });
       setState(answer.ok ? "done" : "failed");
       await client.invalidateQueries();
     } catch {
@@ -28,7 +36,7 @@ export function TestMoney() {
       {NETWORK_NOTE}{" "}
       {NETWORK === "local" && address && (
         <button type="button" onClick={() => void get()} disabled={state === "busy"} className={LINK}>
-          {{ idle: "Get 1,000 test dollars", busy: "Sending", done: "Get 1,000 more", failed: "The local chain did not answer. Try again" }[state]}
+          {TEXTS[state]}
         </button>
       )}
     </p>

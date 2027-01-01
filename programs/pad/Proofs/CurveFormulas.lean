@@ -109,8 +109,8 @@ theorem spotSell_ok {x y amount gross : UInt64} (h : spotSell x y amount s = .ok
   rw [← hy]
   exact fl_ok k1
 
-/- When the sale is over, the virtual money goes, and the pool gets as many of the coins kept for it as fit the price,
-rounded down, but at most all of them. The vault gets the others. -/
+/- When the sale is over, `x0` goes: the virtual money, and the part of the other money that waits for Raydium. The coin's own pool gets
+the rest, and as many of the coins kept for it as fit the price, rounded down, but at most all of them. The vault gets the others. -/
 theorem openPool_ok {x y x0 lp stock : UInt64} {c : Curve} (h : openPool x y x0 lp stock s = .ok c s') :
     x0.toNat ≤ x.toNat ∧ 0 < x.toNat ∧
     c.x.toNat = x.toNat - x0.toNat ∧
@@ -162,7 +162,8 @@ theorem feeOf_ok {sum feeBps vaultBps creatorBps minFee : UInt64} {f : Fee}
 
 /-! ## The claim, and the limit of a side (SPEC 6.1) -/
 
-/- The claim is what the curve would pay, rounded down, if all coins that are not in the vault were sold at once. -/
+/- The claim is what the curve would pay, rounded down, if all coins that are not in the vault were sold at once. `lp` stands for all coins
+that are kept for a pool, also those that wait for Raydium. -/
 theorem claimOf_ok {x y yEnd lp stock claim : UInt64} (h : claimOf x y yEnd lp stock s = .ok claim s') :
     let others := 10 ^ 15 - (y.toNat - yEnd.toNat) - lp.toNat - stock.toNat
     yEnd.toNat ≤ y.toNat ∧ y.toNat - yEnd.toNat + lp.toNat + stock.toNat ≤ 10 ^ 15 ∧
@@ -186,17 +187,85 @@ theorem claimOf_ok {x y yEnd lp stock claim : UInt64} (h : claimOf x y yEnd lp s
   rw [hall, e] at hd hclaim
   exact ⟨hend, hle, hd, hclaim, rfl⟩
 
-/- A side may stand for `bps` of the coins that the curve still has for buyers, now and in the pool, rounded down. The limit
-is in size units of 10 ^ 4 base units of the coin, so the divisor is 10 ^ 4 for the bps times 10 ^ 4. -/
-theorem limitOf_ok {y yEnd lp bps limit : UInt64} (h : limitOf y yEnd lp bps s = .ok limit s') :
-    yEnd.toNat ≤ y.toNat ∧ limit.toNat = (y.toNat - yEnd.toNat + lp.toNat) * bps.toNat / 10 ^ 8 ∧ s' = s := by
+/- The coins that the limit of a side is a share of. Before the coin's own pool opens (`lp` is not 0 then) these are the coins that are
+kept for it. Later they are the coins in it, but no more than its money buys at the price `mark`. -/
+def coinsFor (x y lp mark : Nat) : Nat := if lp = 0 then y * x / max x (y * mark / 10 ^ 10) else lp
+
+/- In the pool that is never more than the coins that the pool has. At `mark` they are worth no more than its money, or less than one
+lamport more, because the program rounds. -/
+theorem coinsFor_worth (x y mark : Nat) :
+    coinsFor x y 0 mark ≤ y ∧ coinsFor x y 0 mark * mark < (x + 1) * 10 ^ 10 := by
+  unfold coinsFor
+  rw [ite_eq_left rfl]
+  have hw := (floor_bounds (y * mark) (10 ^ 10) (by decide)).2
+  generalize y * mark / 10 ^ 10 = w at hw ⊢
+  have hle : y * x / max x w ≤ y :=
+    Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact Nat.mul_le_mul_right y (Nat.le_max_left x w))
+  refine ⟨hle, ?_⟩
+  by_cases hc : w ≤ x
+  · exact Nat.lt_of_le_of_lt (Nat.mul_le_mul_right mark hle)
+      (Nat.lt_of_lt_of_le hw (Nat.mul_le_mul_right _ (Nat.add_le_add_right hc 1)))
+  · have hwx : x < w := Nat.lt_of_not_le hc
+    rw [Nat.max_eq_right (Nat.le_of_lt hwx)]
+    have hdiv := Nat.div_mul_le_self (y * x) w
+    generalize y * x / w = c at hdiv ⊢
+    refine Nat.lt_of_mul_lt_mul_right (a := w) ?_
+    calc c * mark * w = c * w * mark := Nat.mul_right_comm _ _ _
+      _ ≤ y * x * mark := Nat.mul_le_mul_right _ hdiv
+      _ = x * (y * mark) := by rw [Nat.mul_comm y x, Nat.mul_assoc]
+      _ ≤ x * ((w + 1) * 10 ^ 10) := Nat.mul_le_mul_left _ (Nat.le_of_lt hw)
+      _ = (x * w + x) * 10 ^ 10 := by rw [← Nat.mul_assoc, Nat.mul_add, Nat.mul_one]
+      _ < (x * w + w) * 10 ^ 10 := Nat.mul_lt_mul_of_pos_right (Nat.add_lt_add_left hwx _) (by decide)
+      _ = (x + 1) * 10 ^ 10 * w := by rw [← Nat.succ_mul, Nat.mul_right_comm]
+
+/- While `mark` is not above the price of the pool, all its coins count. -/
+theorem coinsFor_all {x y mark : Nat} (hx : 0 < x) (h : y * mark ≤ x * 10 ^ 10) : coinsFor x y 0 mark = y := by
+  unfold coinsFor
+  have hw : y * mark / 10 ^ 10 ≤ x := Nat.div_le_of_le_mul (by rw [Nat.mul_comm (10 ^ 10)]; exact h)
+  rw [ite_eq_left rfl, Nat.max_eq_left hw]
+  exact Nat.mul_div_cancel y hx
+
+/- A sale in front of an order brings the pool from `x` and `y` to `x'` and `y'`. After it no more coins count than the money from before
+the sale buys at `mark`. So while `mark` is not below the price of the pool before the sale, the sale raises no limit. While `mark` is
+below it, which as a rule is so while the users are net long, a sale can raise the limit, but only up to that number. -/
+theorem coinsFor_sale {x y x' mark : Nat} (y' : Nat) (hx : x' < x) :
+    coinsFor x' y' 0 mark * mark < x * 10 ^ 10 ∧
+    (x * 10 ^ 10 ≤ y * mark → coinsFor x' y' 0 mark ≤ coinsFor x y 0 mark) := by
+  have h1 := Nat.lt_of_lt_of_le (coinsFor_worth x' y' mark).2 (Nat.mul_le_mul_right (10 ^ 10) hx)
+  refine ⟨h1, fun hmark => ?_⟩
+  generalize coinsFor x' y' 0 mark = c at h1
+  unfold coinsFor
+  rw [ite_eq_left rfl]
+  have hw : x ≤ y * mark / 10 ^ 10 := (Nat.le_div_iff_mul_le (by decide)).mpr hmark
+  have hdiv := Nat.div_mul_le_self (y * mark) (10 ^ 10)
+  generalize y * mark / 10 ^ 10 = w at hw hdiv
+  rw [Nat.max_eq_right hw, Nat.le_div_iff_mul_le (by omega)]
+  refine Nat.le_of_mul_le_mul_right (c := 10 ^ 10) ?_ (by decide)
+  calc c * w * 10 ^ 10 = c * (w * 10 ^ 10) := Nat.mul_assoc _ _ _
+    _ ≤ c * (y * mark) := Nat.mul_le_mul_left _ hdiv
+    _ = y * (c * mark) := Nat.mul_left_comm _ _ _
+    _ ≤ y * (x * 10 ^ 10) := Nat.mul_le_mul_left _ (Nat.le_of_lt h1)
+    _ = y * x * 10 ^ 10 := (Nat.mul_assoc _ _ _).symm
+
+/- A side may stand for `bps` of these coins, rounded down. The limit is in size units of 10 ^ 4 base units of the coin, so the
+divisor is 10 ^ 4 for the bps times 10 ^ 4. -/
+theorem limitOf_ok {x y lp mark bps limit : UInt64} (h : limitOf x y lp mark bps s = .ok limit s') :
+    limit.toNat = coinsFor x.toNat y.toNat lp.toNat mark.toNat * bps.toNat / 10 ^ 8 ∧ s' = s := by
   unfold limitOf at h
-  obtain ⟨sale, s1, h1, k1⟩ := bind_ok h
-  obtain ⟨hsale, hend, rfl⟩ := checkedSub64_ok h1
-  obtain ⟨coins, s2, h2, k2⟩ := bind_ok k1
-  obtain ⟨hcoins, _, rfl⟩ := checkedAdd64_ok h2
+  obtain ⟨worth, s1, h1, k1⟩ := bind_ok h
+  obtain ⟨_, hworth, rfl⟩ := fl_ok h1
+  obtain ⟨inPool, s2, h2, k2⟩ := bind_ok k1
+  obtain ⟨_, hpool, rfl⟩ := fl_ok h2
   obtain ⟨_, hlimit, rfl⟩ := fl_ok k2
-  rw [hcoins, hsale, show (100000000 : UInt64).toNat = 10 ^ 8 from rfl] at hlimit
-  exact ⟨hend, hlimit, rfl⟩
+  rw [larger_toNat, hworth, show (10000000000 : UInt64).toNat = 10 ^ 10 from rfl] at hpool
+  have e : (if lp != 0 then lp else inPool).toNat = coinsFor x.toNat y.toNat lp.toNat mark.toNat := by
+    unfold coinsFor
+    by_cases hlp : lp = 0
+    · subst hlp
+      rw [ite_eq_right (by decide), ite_eq_left (by rfl), hpool]
+    · have hn : lp.toNat ≠ 0 := fun hn => hlp (UInt64.toNat_inj.mp hn)
+      rw [ite_eq_left (bne_iff_ne.mpr hlp), ite_eq_right hn]
+  rw [e, show (100000000 : UInt64).toNat = 10 ^ 8 from rfl] at hlimit
+  exact ⟨hlimit, rfl⟩
 
 end Pad.Proofs

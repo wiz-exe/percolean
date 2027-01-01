@@ -12,12 +12,15 @@ import {
   listCoins,
   NOBODY,
   openLaunchpad,
+  type Page,
   PublicKey,
+  type raydium,
   readCoinHistory,
   readCoins,
   readDesk,
   readHoldings,
   readNames,
+  readRaydium,
   readTrader,
   readTraderHistory,
   type Seen,
@@ -30,17 +33,13 @@ import type { CoinName } from "@/components/types";
 import { type Document, readDocument } from "@/lib/document";
 import { entryOf, fillsNeeded } from "@/lib/entry";
 import { shortAddress } from "@/lib/format";
-import { readable } from "@/lib/launch";
 import { ADDRESSES, IS_OPEN } from "@/lib/network";
 import { fillsOf } from "@/lib/rows";
+import { latestSlot } from "./latest";
+import { lasts, namesOf } from "./names";
+import { ENOUGH, join, readBack, readNew, type Tape } from "./tape";
 
 const [PAD, CORE] = IS_OPEN ? [new PublicKey(ADDRESSES.pad), new PublicKey(ADDRESSES.core)] : [NOBODY, NOBODY];
-
-/// The slot of the last transaction that this page has sent. Every later read has to know it.
-let latest: number | undefined;
-export function sawSlot(slot: number): void {
-  latest = Math.max(latest ?? 0, slot);
-}
 
 // the launchpad
 
@@ -54,6 +53,7 @@ const launchpad = (rpc: AccountRpc) =>
   });
 
 const placesOf = async (client: QueryClient, rpc: AccountRpc): Promise<Addresses> => (await client.ensureQueryData(launchpad(rpc))).at;
+const keysOf = (mints: readonly string[]) => mints.map((mint) => new PublicKey(mint));
 
 export function useLaunchpad() {
   const { connection } = useConnection();
@@ -67,16 +67,16 @@ export function useCoins() {
   const client = useQueryClient();
   return useQuery({
     queryKey: ["coins"],
-    queryFn: async () => (IS_OPEN ? listCoins(connection, await placesOf(client, connection), latest) : []),
+    queryFn: async () => (IS_OPEN ? listCoins(connection, await placesOf(client, connection), latestSlot()) : []),
     refetchInterval: IS_OPEN && 8_000,
   });
 }
 
 /// A name with everything that its creator wrote.
-export interface About extends CoinName, Omit<Document, "picture"> {}
-
-type Names = Record<string, { name: string; symbol: string; uri: string } | null>;
-const names = new Map<string, NonNullable<Names[string]>>();
+export interface About extends CoinName, Omit<Document, "picture"> {
+  /// The creator can still change the name and the picture.
+  mutable: boolean;
+}
 
 const nothing: Record<string, Document> = {};
 const byUri = (results: { data?: Document & { uri: string } }[]): Record<string, Document> => {
@@ -84,42 +84,42 @@ const byUri = (results: { data?: Document & { uri: string } }[]): Record<string,
   return found.length > 0 ? Object.fromEntries(found) : nothing;
 };
 
-/// Names, pictures and links of these coins. They never change, so each is read once. Undefined until the names are there; the
-/// pictures come later.
+/// Names, pictures and links of these coins. Undefined until the names are there; the pictures come later.
 export function useAbout(mints: readonly string[] | undefined): ((mint: string) => About) | undefined {
   const { connection } = useConnection();
   const client = useQueryClient();
   const read = useQuery({
     queryKey: ["names", mints?.join() ?? ""],
     enabled: mints !== undefined,
-    queryFn: async (): Promise<Names> => {
-      const missing = mints!.filter((mint) => !names.has(mint));
-      const found = missing.length ? await readNames(connection, await placesOf(client, connection), missing.map((mint) => new PublicKey(mint))) : [];
-      found.forEach((one, n) => one && names.set(missing[n], { name: readable(one.name), symbol: readable(one.symbol), uri: one.uri }));
-      return Object.fromEntries(mints!.map((mint) => [mint, names.get(mint) ?? null]));
+    queryFn: () => {
+      return namesOf(mints!, async (missing) => readNames(connection, await placesOf(client, connection), keysOf(missing)));
     },
     placeholderData: (before) => before,
-    staleTime: Infinity,
-    refetchInterval: ({ state }) => (state.data && Object.values(state.data).includes(null) ? 20_000 : false),
+    staleTime: ({ state }) => (state.data ? lasts(state.data) : 0),
+    refetchInterval: ({ state }) => (state.data ? lasts(state.data) : false),
   });
   const uris = useMemo(() => [...new Set(Object.values(read.data ?? {}).flatMap((one) => (one?.uri ? [one.uri] : [])))], [read.data]);
   const documents = useQueries({
-    queries: uris.map((uri) => ({
-      queryKey: ["document", uri],
-      queryFn: async () => ({ ...(await readDocument(uri)), uri }),
-      staleTime: Infinity,
-      gcTime: Infinity,
-      retry: 1,
-    })),
+    queries: uris.map((uri) =>
+      queryOptions({
+        queryKey: ["document", uri],
+        queryFn: async () => ({ ...(await readDocument(uri)), uri }),
+        staleTime: Infinity,
+        gcTime: Infinity,
+        retry: 1,
+        // IPFS can lack the file of a new coin for some minutes
+        refetchInterval: ({ state }) => (state.data || state.errorUpdateCount > 10 ? false : 60_000),
+      }),
+    ),
     combine: byUri,
   });
   const ready = mints !== undefined && (read.data !== undefined || read.isError);
   return useMemo(() => {
     if (!ready) return undefined;
     return (mint) => {
-      const one = read.data?.[mint];
-      const document = documents[one?.uri ?? ""] ?? { links: {} };
-      return { ...document, mint, name: one?.name || shortAddress(mint), symbol: one?.symbol || mint.slice(0, 4) };
+      const { name, symbol, uri = "", mutable = false } = read.data?.[mint] ?? {};
+      const document = documents[uri] ?? { links: {} };
+      return { ...document, mint, name: name || shortAddress(mint), symbol: symbol || mint.slice(0, 4), mutable };
     };
   }, [ready, read.data, documents]);
 }
@@ -152,8 +152,12 @@ const SLOT = 0.22;
 /// A coin, and with a wallet everything that its orders depend on.
 export interface Seat {
   state: CoinState;
+  /// The coin's pool on Raydium, or null.
+  raydium: raydium.RaydiumPool | null;
   desk?: Desk;
 }
+
+export const hasMoved = ({ coin }: CoinState): boolean => !coin.pool.equals(NOBODY);
 
 /// `data` is null if this address is not a coin of the launchpad.
 export function useSeat(mint: string) {
@@ -167,58 +171,55 @@ export function useSeat(mint: string) {
       const key = new PublicKey(mint);
       if (user) {
         try {
-          const desk = await readDesk(connection, at, key, user, latest);
-          return { state: desk.state, desk };
+          const desk = await readDesk(connection, at, key, user, latestSlot());
+          return { state: desk.state, raydium: desk.raydium, desk };
         } catch (problem) {
           if (!String(problem).includes("there is no coin")) throw problem;
           return null;
         }
       }
-      const [state] = await readCoins(connection, at, [key], latest);
-      return state ? { state } : null;
+      const [state] = await readCoins(connection, at, [key], latestSlot());
+      if (!state) return null;
+      const [raydium] = hasMoved(state) ? await readRaydium(connection, at, [key], latestSlot()) : [null];
+      return { state, raydium };
     },
-    placeholderData: (before) => (before?.state.coin.mint.toBase58() === mint ? { state: before.state } : undefined),
+    placeholderData: (before) => (before?.state.coin.mint.toBase58() === mint ? { ...before, desk: undefined } : undefined),
     refetchInterval: 3_000,
   });
 }
 
-interface Tape {
-  /// Oldest first.
-  events: Seen[];
-  newest?: string;
-  older?: string;
-}
 const PAGE = 100;
 
-/// Everything that happened to a coin: the newest hundred transactions, then what is new, and older ones on demand.
-export function useTape(mint: string) {
+/// Everything that happened to a coin: the newest trades, then what is new, and older ones on demand. `count`: the trades that the coin has
+/// counted itself, if the page knows it.
+export function useTape(mint: string, count = 0n) {
   const { connection } = useConnection();
   const client = useQueryClient();
   const queryKey = ["tape", mint];
-  const read = async (page: { before?: string; until?: string }) =>
-    readCoinHistory(connection, await placesOf(client, connection), new PublicKey(mint), { limit: PAGE, ...page });
+  const read = async (page: Page) => {
+    return readCoinHistory(connection, await placesOf(client, connection), new PublicKey(mint), { limit: PAGE, ...page });
+  };
 
   const tape = useQuery({
     queryKey,
     queryFn: async (): Promise<Tape> => {
-      const until = client.getQueryData<Tape>(queryKey)?.newest;
-      const first = await read({ until });
-      const events = [...first.events];
-      for (let before = first.older; until && before; ) {
-        const page = await read({ until, before });
-        events.unshift(...page.events);
-        before = page.older;
-      }
+      const known = client.getQueryData<Tape>(queryKey);
+      const counts = { count, due: known?.count ?? 0n };
+      if (!known?.newest) return { ...(await readBack(read, ENOUGH)), ...counts };
+      const news = await readNew(read, known.newest);
+      // After a long time in the background something is missing between the two, and the list begins again.
+      if (news.older) return { ...news, ...counts };
       // Older ones may have come in the meantime.
-      const now = client.getQueryData<Tape>(queryKey);
-      return { events: [...(now?.events ?? []), ...events], newest: first.newest, older: now ? now.older : first.older };
+      return { ...join(client.getQueryData<Tape>(queryKey) ?? known, news), ...counts };
     },
     refetchInterval: 5_000,
   });
   const more = useMutation({
     mutationFn: async () => {
-      const page = await read({ before: client.getQueryData<Tape>(queryKey)?.older });
-      client.setQueryData<Tape>(queryKey, (now) => now && { ...now, events: [...page.events, ...now.events], older: page.older });
+      const older = client.getQueryData<Tape>(queryKey)?.older;
+      const page = await readBack(read, 1, older);
+      // not if the list has begun again in the meantime
+      client.setQueryData<Tape>(queryKey, (now) => (now && now.older === older ? { ...now, ...join(page, now) } : now));
     },
   });
   return { ...tape, more: tape.data?.older ? () => more.mutate() : undefined, loading: more.isPending };
@@ -234,7 +235,7 @@ export function useTrader() {
   return useQuery({
     queryKey: ["trader", user?.toBase58() ?? ""],
     enabled: IS_OPEN && user !== null,
-    queryFn: async () => readTrader(connection, await placesOf(client, connection), user!, latest),
+    queryFn: async () => readTrader(connection, await placesOf(client, connection), user!, latestSlot()),
     refetchInterval: 4_000,
   });
 }
@@ -248,11 +249,28 @@ export function useHoldings(mints: readonly string[] | undefined) {
     queryKey: ["holdings", user?.toBase58() ?? "", mints?.length ?? 0],
     enabled: user !== null && mints !== undefined,
     queryFn: async (): Promise<Record<string, bigint>> => {
-      const found = await readHoldings(connection, await placesOf(client, connection), user!, mints!.map((mint) => new PublicKey(mint)));
+      const found = await readHoldings(connection, await placesOf(client, connection), user!, keysOf(mints!));
       return Object.fromEntries(mints!.map((mint, n) => [mint, found[n] ?? 0n]));
     },
     refetchInterval: 8_000,
   });
+}
+
+/// The pools on Raydium of these coins, which have moved there.
+export function usePools(mints: readonly string[]): Readonly<Record<string, raydium.RaydiumPool | null>> {
+  const { connection } = useConnection();
+  const client = useQueryClient();
+  const { data } = useQuery({
+    queryKey: ["pools", mints.join()],
+    enabled: mints.length > 0,
+    queryFn: async (): Promise<Record<string, raydium.RaydiumPool | null>> => {
+      const found = await readRaydium(connection, await placesOf(client, connection), keysOf(mints), latestSlot());
+      return Object.fromEntries(mints.map((mint, n) => [mint, found[n]]));
+    },
+    placeholderData: (before) => before,
+    refetchInterval: 8_000,
+  });
+  return data ?? NONE;
 }
 
 const PAGES = 10;
@@ -262,7 +280,9 @@ const PAGES = 10;
 export function useEntries(trader: Trader | undefined): Readonly<Record<string, bigint | undefined>> {
   const { connection } = useConnection();
   const client = useQueryClient();
-  const open = [...(trader?.mints ?? [])].map(([id, mint]) => ({ id: String(id), mint, size: sizeIn(trader!.account, id) })).filter((one) => one.size !== 0n);
+  const open = [...(trader?.mints ?? [])]
+    .map(([id, mint]) => ({ id: String(id), mint, size: sizeIn(trader!.account, id) }))
+    .filter((one) => one.size !== 0n);
   const { data } = useQuery({
     queryKey: ["entries", trader?.user.toBase58() ?? "", open.map((one) => `${one.id}:${one.size}`).join()],
     enabled: open.length > 0,
@@ -281,8 +301,28 @@ export function useEntries(trader: Trader | undefined): Readonly<Record<string, 
     placeholderData: (before) => before,
     staleTime: Infinity,
     // Right after a trade a node can show the new size before it lists the trade.
-    refetchInterval: ({ state }) => (state.data && Object.values(state.data).includes(undefined) && state.dataUpdateCount < 4 ? 4_000 : false),
+    refetchInterval: ({ state: { data, dataUpdateCount } }) => {
+      return data && Object.values(data).includes(undefined) && dataUpdateCount < 4 ? 4_000 : false;
+    },
   });
   return data ?? NONE;
 }
 const NONE = {};
+
+// dollars
+
+const MINUTE = 60_000;
+
+/// What one SOL costs in dollars, if this site knows it. It only stands beside what the chain says.
+export function useUsd(): number | undefined {
+  const { data } = useQuery({
+    queryKey: ["usd"],
+    queryFn: async () => {
+      const answer = await fetch("/api/sol", { signal: AbortSignal.timeout(10_000) });
+      return ((await answer.json()) as { usd: number | null }).usd;
+    },
+    staleTime: MINUTE,
+    refetchInterval: MINUTE,
+  });
+  return data ?? undefined;
+}

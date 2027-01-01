@@ -2,11 +2,11 @@
 operations, fast enough for a search with millions of steps. test_model.py compares it with the real programs after every step.
 
     b = Bank(tier=1)
-    b.tend(); b.buy("a", 100 * USD); b.slot += 2; b.tend()
-    b.deposit("a1", 50 * USD); b.order("a1", True, 10**6)
+    b.tend(); b.buy("a", SOL); b.slot += 2; b.tend()
+    b.deposit("a1", SOL // 10); b.order("a1", True, 10**6)
 
 A person is a letter. The wallets of a person are named by the letter and a number ("a1", "a2"), each with a portfolio in Core.
-USDC and coins belong to the person: one owner can send them between his wallets for nothing.
+SOL and coins belong to the person: one owner can send them between his wallets for nothing.
 
 A method is one instruction. It raises Refused with the error of the program. Then the object is no longer good: `attempt` runs an
 instruction and takes everything back if it is refused.
@@ -19,25 +19,60 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from lib.pad import SUPPLY, ConfigTerms  # noqa: E402
 
-USD = 10**6
+SOL = 10**9
+FIRST = SOL // 100  # the first money of the buffer, and the least that it should have
 SU = 10**4  # coin base units in one size unit
 CONTRACT = 10**6  # size units
 BPS = 10**4
 ZERO = 2**62  # an index at the start
 FLAT, LONG, SHORT = 0, 1, 2
 ACTIVE, WIND_DOWN, RESOLVED = 0, 1, 2
-MIN_MM = 100_000
-LEAST = 50_000
-FREE = 10  # these four are of SPEC 6.8 and 6.9, in bps of x
+MIN_MM = 1_000_000
+LEAST = 500_000
+PATIENCE, PAUSE, PARTS = 2_800_000, 50, 512  # slots until `keep` and until its next part, the largest part of x and y
+FREE = 3  # the free part of a sale and what losers may owe, in bps of x: SPEC 6.8 and 6.9
 LATE = 15
-MOST = 1_200
-BUFFER = 30
+INSURED = 200  # buffer and fund together have at most im / INSURED bps of x
+PACE = 4  # slots for a whole step of the price
+COVER = 6  # steps of the price that the buffer pays for
+FAR = 4  # steps between the mark and the exit price: further away there is no new position, and `relief` pays for no closing
+SHARE = 144  # the square of 12%, in bps: rule 1 of SPEC 6.9
+TRADE, CREATOR = 300, 9_700  # Raydium's fees in millionths
+COST = 175_596_775  # of a pool on Raydium: its price, the rent of its accounts and the reward for `migrate`
 
 
 class Refused(Exception):
     @property
     def error(self):
         return self.args[0]
+
+
+class Raydium:
+    """The pool on Raydium. Of what somebody gives 0.03% are for the pool, less 16% of that for Raydium. 0.97% of the SOL of a trade wait
+    for the coin."""
+
+    def __init__(self, x: int, y: int, slot: int = 0):
+        self.x, self.y, self.owed, self.made = x, y, 0, slot
+
+    def buy(self, amount: int) -> int:
+        fee = cl(amount, TRADE + CREATOR, 10**6)
+        net = amount - fee
+        creator = fee * CREATOR // (TRADE + CREATOR)
+        out = net * self.y // (self.x + net)
+        self.x += net + stays(fee - creator)
+        self.y -= out
+        self.owed += creator
+        return out
+
+    def sell(self, amount: int) -> int:
+        fee = cl(amount, TRADE, 10**6)
+        net = amount - fee
+        gross = net * self.x // (self.y + net)
+        creator = cl(gross, CREATOR, 10**6)
+        self.x -= gross
+        self.y += net + stays(fee)
+        self.owed += creator
+        return gross - creator
 
 
 class Folio:
@@ -60,6 +95,11 @@ def cl(a, b, d):
     return -(-a * b // d)
 
 
+def stays(fee):
+    """What Raydium leaves in the pool of its fee."""
+    return fee - fee * 12 // 100 - fee * 4 // 100
+
+
 def price(x, y):
     return min(10**12, max(1, x * 10**10 // y))
 
@@ -68,14 +108,19 @@ class Bank:
     def __init__(self, tier: int = 1, terms: ConfigTerms = ConfigTerms(), slot: int = 10):
         t, r = terms, terms.tiers[tier]
         self.slot = slot
-        self.x, self.y, self.x0, self.y_end, self.lp, self.stock = t.x0, t.y0, t.x0, t.y0 - t.sale, t.lp, t.stock
+        self.x, self.y, self.x0, self.y_end = t.x0, t.y0, t.x0, t.y0 - t.sale
+        self.lp, self.out, self.stock = t.lp, t.out, t.stock
         self.status = 1
+        self.aside = self.ended = 0  # what waits for Raydium, with `out`, and since when
+        self.ray = None  # the pool there
         self.net_long = self.net_short = self.longs = self.shorts = self.creator_owed = self.protocol_owed = 0
         self.fee_bps, self.fee_vault_bps, self.fee_creator_bps, self.min_fee = t.fee_bps, t.fee_vault_bps, t.fee_creator_bps, t.min_fee
         self.spread_bps, self.spread_creator_bps, self.spread_protocol_bps = t.spread_bps, t.spread_creator_bps, t.spread_protocol_bps
         self.im_bps, self.mm_bps, self.liq_bps, self.step = r.im, r.mm, r.liq, r.step
         self.max_long, self.max_short = r.max_long, r.max_short
-        self.vault = 0  # USDC in usdc_vault
+        self.vault = 0  # lamports in sol_vault
+        self.fund = FIRST  # fees that may still go into the market's buffer
+        self.relief = 0  # fees that may pay for closings beyond Core's band
         # the market. Lists by side: index 1 long, 2 short
         self.market, self.mark, self.last = ACTIVE, 0, slot
         self.k, self.oi, self.raw, self.rem = [0, ZERO, ZERO], [0, 0, 0], [0, 0, 0], [0, 0, 0]
@@ -83,7 +128,7 @@ class Bank:
         self.wind_slot = self.num = self.den = 0
         # people
         self.folios: dict[str, Folio] = {"maker": Folio()}
-        self.usdc: dict[str, int] = {}
+        self.sol: dict[str, int] = {}
         self.coins: dict[str, int] = {}
 
     # the state as a whole
@@ -92,7 +137,10 @@ class Bank:
         new = object.__new__(type(self))
         new.__dict__.update(self.__dict__)
         new.k, new.oi, new.raw, new.rem = self.k[:], self.oi[:], self.raw[:], self.rem[:]
-        new.usdc, new.coins = self.usdc.copy(), self.coins.copy()
+        new.sol, new.coins = self.sol.copy(), self.coins.copy()
+        if self.ray:
+            new.ray = Raydium.__new__(Raydium)
+            new.ray.__dict__.update(self.ray.__dict__)
         new.folios = {}
         for name, folio in self.folios.items():
             new.folios[name] = twin = Folio.__new__(Folio)
@@ -122,7 +170,7 @@ class Bank:
         return self.folios[wallet]
 
     def _pay(self, wallet: str, amount: int) -> None:
-        self.usdc[wallet[0]] = self.usdc.get(wallet[0], 0) + amount
+        self.sol[wallet[0]] = self.sol.get(wallet[0], 0) + amount
 
     # what the numbers mean
 
@@ -153,29 +201,47 @@ class Bank:
 
     @property
     def claim(self) -> int:
-        others = SUPPLY - (self.y - self.y_end) - self.lp - self.stock
+        others = self.others
         return self.x * others // (self.y + others)
+
+    @property
+    def others(self) -> int:
+        """The coins of everybody else. Those that are kept for the two pools are nobody's."""
+        return SUPPLY - (self.y - self.y_end) - self.lp - self.out - self.stock
 
     @property
     def price(self) -> int:
         return price(self.x, self.y)
 
+    def exit_at(self, x: int, y: int) -> int:
+        """The price for Core follows this one: the average at which the vault could end all its contracts on the curve."""
+        y += (self.net_long - self.net_short) * SU
+        return price(x, y) if y > 0 else 10**12
+
+    @property
+    def exit(self) -> int:
+        return self.exit_at(self.x, self.y)
+
+    def coins_at(self, mark: int) -> int:
+        """The coins that the limits of longs and shorts are a share of: those that are kept for the pool, and later those in it, as far
+        as its money could buy them at this price."""
+        return self.lp or self.y * self.x // max(self.x, self.y * mark // 10**10)
+
     @property
     def base(self) -> int:
-        """The coins of the curve that are there for real."""
-        return self.y - self.y_end + self.lp
+        return self.coins_at(self.mark)
 
     @property
     def flat(self) -> bool:
         return not (any(self.oi) or any(self.raw))
 
     def missing(self, back: int = 0) -> int:
-        """What the USDC vault lacks of the money that has to stay in it."""
-        return max(0, (self.claim if back else self.claim * 3 // 4) + self.creator_owed + self.protocol_owed - self.vault)
+        """What the SOL vault lacks of the money that has to stay in it."""
+        return max(0, (self.claim if back else self.claim * 3 // 4) + self.creator_owed + self.protocol_owed + self.aside - self.vault)
 
     @property
     def spare(self) -> int:
-        return max(0, self.vault - self.claim * 3 // 4 - self.creator_owed - self.protocol_owed)
+        return max(0, self.vault - self.claim * 3 // 4 - self.creator_owed - self.protocol_owed - self.aside)
 
     def margin(self, p: int, rate: int) -> int:
         """The margin of the larger side of the users, with a little on top."""
@@ -199,8 +265,15 @@ class Bank:
         self.y -= n
         self.stock += n
 
+    def _buy_back(self, gone: int) -> None:
+        """The coins that the vault had sold for so many net shorts, but no more than Core has brought money for."""
+        money = gone * self.mark // CONTRACT
+        self._buy_coins(min(gone * SU, self.y * money // (self.x + money), max(0, self.y - self.y_end - 1)))
+
     def _split(self, fee: int) -> None:
         to_creator = fee * self.fee_creator_bps // BPS
+        self.fund += fee * self.fee_vault_bps // BPS // 2
+        self.relief += fee * self.fee_vault_bps // BPS // 4
         self.creator_owed += to_creator
         self.protocol_owed += fee - fee * self.fee_vault_bps // BPS - to_creator
 
@@ -219,19 +292,44 @@ class Bank:
             used, over = cl(x, out, self.y_end), True
         if out <= 0:
             raise Refused(1020)
+        kept = self.kept(self.x + used, self.y - out)
+        kept = min(kept, out - 1) if over else kept
+        if kept >= out:
+            raise Refused(1020)
         fee = max(used * self.fee_bps // BPS, self.min_fee)
         self._split(fee)
         self.x += used
         self.y -= out
+        self.stock += kept
+        out -= kept
         if over:
-            real = self.x - self.x0
-            kept = min(self.lp, real * self.y // self.x)
-            self.stock += self.lp - kept
-            self.x, self.y, self.x0, self.y_end, self.lp, self.status = real, kept, 0, 0, 0, 2
+            self._end_sale()
         self._pay(who, -used - fee)
         self.vault += used + fee
         self.coins[who[0]] = self.coins.get(who[0], 0) + out
         return out
+
+    def kept(self, x: int, y: int) -> int:
+        """The coins that stay with the vault in a purchase that moves the curve to `x`, `y`, because the net shorts cost it more then than
+        the mark brings."""
+        def exposure(p: int) -> int:
+            return cl(self.net_short, max(0, p - self.mark), CONTRACT)
+
+        if not self.net_short:
+            return 0
+        return cl(max(0, exposure(self.exit_at(x, y)) - max(exposure(self.exit), self.x * FREE // BPS)), y, x)
+
+    def _end_sale(self) -> None:
+        """A part of the money waits with its coins for Raydium, and the coin's own pool opens with the others."""
+        real = self.x - self.x0
+        self.aside = real * self.out // (self.lp + self.out)
+        moved = min(self.out, self.aside * self.y // self.x)
+        rest = real - self.aside
+        kept = min(self.lp, rest * self.y // self.x)
+        self.stock += self.out - moved + self.lp - kept
+        self.x, self.y, self.out = rest, kept, moved
+        self.x0 = self.y_end = self.lp = 0
+        self.status, self.ended = 2, self.slot
 
     def extra(self, gross: int, amount: int) -> int:
         """What a sale pays because the net longs are worth more at the mark than on the curve behind it."""
@@ -240,8 +338,8 @@ class Bank:
 
         if not self.net_long:
             return 0
-        after = max(1, (self.x - gross) * 10**10 // (self.y + amount))
-        return max(0, exposure(after) - max(exposure(self.price), self.x * FREE // BPS))
+        after = self.exit_at(self.x - gross, self.y + amount)
+        return max(0, exposure(after) - max(exposure(self.exit), self.x * FREE // BPS))
 
     def sell(self, who: str, amount: int) -> int:
         if amount <= 0:
@@ -251,7 +349,7 @@ class Bank:
         if gross <= fee + extra:
             raise Refused(1020)
         paid = gross - fee - extra
-        if self.vault < paid:
+        if self.vault - self.aside < paid:
             raise Refused(1022)
         if self.coins.get(who[0], 0) < amount:
             raise Refused(1)
@@ -264,7 +362,7 @@ class Bank:
         return paid
 
     def claim_creator(self, who: str) -> int:
-        a = min(self.creator_owed, max(0, self.vault - self.claim * 3 // 4))
+        a = min(self.creator_owed, max(0, self.vault - self.claim * 3 // 4 - self.aside))
         if a <= 0:
             raise Refused(1007)
         self.creator_owed -= a
@@ -273,23 +371,75 @@ class Bank:
         return a
 
     def claim_protocol(self) -> int:
-        a = min(self.protocol_owed, max(0, self.vault - self.claim * 3 // 4))
+        a = min(self.protocol_owed, max(0, self.vault - self.claim * 3 // 4 - self.aside))
         if a <= 0:
             raise Refused(1007)
         self.protocol_owed -= a
         self.vault -= a
         return a
 
+    def migrate(self, cost: int = COST) -> None:
+        """Op 14: what waits becomes a pool on Raydium."""
+        if not self.aside:
+            raise Refused(1014)
+        if self.vault < self.aside:
+            raise Refused(1022)
+        if self.aside <= cost:
+            raise Refused(1020)
+        self.vault -= self.aside
+        self.ray = Raydium(self.aside - cost, self.out, self.slot)
+        self.aside = self.out = 0
+
+    def collect(self) -> None:
+        """Op 15, behind Raydium's own instruction, which keeps 5% of what the pool there owes to the coin."""
+        if not self.ray or not self.ray.owed:
+            raise Refused(6014)
+        a = self.ray.owed - self.ray.owed * 5 // 100
+        self.ray.owed = 0
+        self.vault += a
+        self.creator_owed += a * self.fee_creator_bps // BPS
+        self.protocol_owed += a - a * self.fee_creator_bps // BPS
+
+    def keep(self) -> None:
+        """Op 16: Raydium took no pool. A part of what waits goes into the coin's own one, and the next one may follow PAUSE slots later."""
+        if not self.aside:
+            raise Refused(1014)
+        if self.slot < self.ended + PATIENCE:
+            raise Refused(1015)
+        part = min(self.aside, self.x // PARTS, self.y // PARTS * self.aside // self.out)
+        coins = self.out * part // self.aside
+        self.x += part
+        self.y += coins
+        self.aside -= part
+        self.out -= coins
+        self.ended = self.slot - PATIENCE + PAUSE
+
+    def swap(self, who: str, buys: bool, amount: int) -> int:
+        """A trade on Raydium. A buy gives `amount` lamports, a sale as many coins."""
+        if not self.ray or amount <= 0 or not buys and self.coins.get(who[0], 0) < amount:
+            raise Refused(1)
+        if self.slot == self.ray.made:
+            raise Refused(6000)  # it opens one second later
+        got = self.ray.buy(amount) if buys else self.ray.sell(amount)
+        self._pay(who, -amount if buys else got)
+        self.coins[who[0]] = self.coins.get(who[0], 0) + (got if buys else -amount)
+        return got
+
     def _target(self, top: int) -> int:
-        limit = self.base * max(self.max_long, self.max_short) // 10**8
+        limit = self.coins_at(top) * max(self.max_long, self.max_short) // 10**8
         size = cl(max(self.longs, self.shorts, limit), top, CONTRACT)
-        return cl(size + size // 4, self.im_bps, BPS) + USD
+        return cl(size + size // 4, self.im_bps, BPS) + FIRST
 
     def _want(self, p: int) -> int:
         """What the market's buffer should have."""
         if self.flat:
-            return USD
-        return max(USD, min(cl(cl(max(self.oi), p, CONTRACT), 3 * self.step, BPS), self.x * BUFFER // BPS))
+            return FIRST
+        return max(FIRST, min(cl(cl(max(self.oi), p, CONTRACT), COVER * self.step, BPS), self.insured))
+
+    @property
+    def insured(self) -> int:
+        """The most that the market's buffer and the fund behind it may have."""
+        return self.x * self.im_bps // (BPS * INSURED)
 
     def _maker_equity(self) -> int:
         f = self.folios["maker"]
@@ -298,7 +448,7 @@ class Bank:
 
     def _allowed(self, mark: int, new: int, held: int, against: int) -> int:
         """Step 5 of tend: the new price, or the old one if it has to wait."""
-        if new > mark and cl(self.longs, new, CONTRACT) > self.x * MOST // BPS:
+        if new > mark and cl(self.longs, new, CONTRACT) * self.longs // self.x > self.y * SHARE // (BPS * SU):
             return mark
         gains = self.net_long and new < mark or self.net_short and new > mark
         if gains and min(self.folios["maker"].unpaid, max(0, self.owed - self.pool)) > self.x * LATE // BPS:
@@ -315,17 +465,16 @@ class Bank:
         nl, ns = (held, 0) if maker.side == SHORT else (0, held)
         if self.net_long > nl:
             self._sell_coins((self.net_long - nl) * SU)
-        self.net_long, self.net_short, self.longs, self.shorts = nl, ns, max(0, self.oi[LONG] - ns), max(0, self.oi[SHORT] - nl)
+        still = ns if live else 0  # behind the end of the market net shorts cost the vault nothing any more
+        self._buy_back(self.net_short - still)
+        self.net_long, self.net_short, self.longs, self.shorts = nl, still, max(0, self.oi[LONG] - ns), max(0, self.oi[SHORT] - nl)
         # 2
         mark = new = self.mark
         moves = live and self.slot > self.last and not back
         if moves:
-            new = self.price
+            new = self.exit
             if not self.flat:
-                s = self.step
-                if self.slot - self.last == 1 and s > 1:
-                    s //= 2
-                reach = mark * s // BPS
+                reach = mark * self.step * min(self.slot - self.last, PACE) // (BPS * PACE)
                 new = min(max(new, mark - reach), mark + reach)
         top = max(mark, new)
         went_in = False
@@ -333,10 +482,11 @@ class Bank:
             # 3
             want = 0 if back and self.flat else self._want(top)
             if self.buffer < want:
-                a = min(want + want // 2 - self.buffer, self.spare)
+                a = min(want + want // 2 - self.buffer, self.spare, self.fund)
                 if a >= LEAST:
                     self.vault -= a
                     self.buffer += a
+                    self.fund -= a
             # 4
             if not back:
                 target, equity = self._target(top), self._maker_equity()
@@ -380,6 +530,9 @@ class Bank:
         if b >= LEAST or self.market == RESOLVED:
             self.vault += b
             self.buffer -= b
+            self.fund += b
+        self.fund = min(self.fund, max(0, self.insured - self.buffer))
+        self.relief = min(self.relief, self.x // 1_000)
         if self.reward > 0:
             self.vault += self.reward
             self.reward = 0
@@ -637,8 +790,9 @@ class Bank:
         if (maker.side, held) != (side, self.net_long + self.net_short):  # also a place with units and no contract is refused
             raise Refused(1034)
         means = 0 if maker.money < MIN_MM else min(maker.money * BPS // (self.im_bps + 20), 10**13) * CONTRACT // self.mark
-        if means < (self.shorts if buys else self.longs):
-            means = 0  # the vault could not carry the other side alone
+        other = self.shorts if buys else self.longs
+        if means < other or self.y * (self.im_bps - self.mm_bps) * 3 // (4 * BPS * SU) < other:
+            means = 0  # the vault could not carry the other side alone, or nobody could close behind it
         q = asked
         if buys:
             left = max(0, self.y - self.y_end - 1)
@@ -646,23 +800,52 @@ class Bank:
                 q = min(q, max(0, min(self.base * self.max_long // 10**8, means) - self.longs), left // SU)
             if q <= 0:
                 raise Refused(1035)
+            if not reduce and self._far(buys):
+                raise Refused(1036)
             n = min(q * SU, left)
-            return q, n, max(self.mark, cl(self.x, 10**10, self.y - n))
+            average = cl(self.x, 10**10, self.y - n)
+            fair = max(average, cl(average, self.mark, self.exit), cl(self.mark, BPS - self.im_bps + self.mm_bps, BPS))
+            return q, n, self._bounded(q, fair, self.mark - fair, buys, reduce)
         if not reduce:
             by_stock = max(0, self.stock - self.longs * SU) // 20_000 + self.shorts // 2
             q = min(q, max(0, min(self.base * self.max_short // 10**8, means, by_stock) - self.shorts))
         if q <= 0:
             raise Refused(1035)
+        if not reduce and self._far(buys):
+            raise Refused(1036)
         n = min(q * SU, self.stock)
-        return q, n, min(self.mark, self.x * 10**10 // (self.y + n))
+        average = self.x * 10**10 // (self.y + n)
+        fair = min(average, average * self.mark // self.exit, self.mark * (BPS + self.im_bps - self.mm_bps) // BPS)
+        return q, n, self._bounded(q, fair, fair - self.mark, buys, reduce)
+
+    def _far(self, buys: bool) -> bool:
+        """The mark is more than four steps above the exit price, or for a sell more than four steps below it."""
+        above, below = (self.mark, self.exit) if buys else (self.exit, self.mark)
+        return above > below * (BPS + FAR * self.step) // BPS
+
+    def _bounded(self, q: int, fair: int, better: int, buys: bool, reduce: bool) -> int:
+        """`fair`, or the mark if that is better for the trader than the mark and the vault could not pay it and keep I8."""
+        if better <= 0:
+            return fair
+        longs, shorts = self.longs, self.shorts
+        if buys:
+            longs, shorts = (longs, max(0, shorts - q)) if reduce else (longs + q, shorts)
+        else:
+            longs, shorts = (max(0, longs - q), shorts) if reduce else (longs, shorts + q)
+        size, rate = max(longs, shorts), self.im_bps if longs and shorts else self.mm_bps
+        must = max(MIN_MM, cl(cl(size, self.mark, CONTRACT), rate + 20, BPS)) if size else 0
+        return self.mark if cl(q, better, CONTRACT) > max(0, self.folios["maker"].money - must) else fair
 
     def order(self, wallet: str, buys: bool, asked: int, reduce: bool = False) -> tuple[int, int]:
         """Core op 23 against the vault at any price."""
         taker, maker = self.folio(wallet), self.folios["maker"]
         self._up_to_date(maker)
         q, n, fair = self.quote(buys, asked, reduce)
+        edge, near = self.mark * (self.im_bps - self.mm_bps) // BPS, reduce and not self._far(not buys)
         if buys:
             p = cl(fair, BPS + self.spread_bps, BPS)
+            if near and self.mark + edge < p and cl(q, max(0, fair - self.mark - edge), CONTRACT) <= self.relief:
+                p = self.mark + edge
             self._buy_coins(n)
             self.longs, self.shorts = (self.longs, max(0, self.shorts - q)) if reduce else (self.longs + q, self.shorts)
             c = min(q, self.net_short)
@@ -671,13 +854,20 @@ class Bank:
             p = fair * (BPS - self.spread_bps) // BPS
             if p <= 0:
                 raise Refused(1035)
+            if near and p < self.mark - edge and cl(q, max(0, self.mark - edge - fair), CONTRACT) <= self.relief:
+                p = self.mark - edge
             self._sell_coins(n)
             self.longs, self.shorts = (max(0, self.longs - q), self.shorts) if reduce else (self.longs, self.shorts + q)
             c = min(q, self.net_long)
             self.net_long, self.net_short = self.net_long - c, self.net_short + q - c
-        earned = q * abs(p - fair) // CONTRACT
-        self.creator_owed += earned * self.spread_creator_bps // BPS
-        self.protocol_owed += earned * self.spread_protocol_bps // BPS
+        better = p - fair if buys else fair - p
+        earned = q * max(0, better) // CONTRACT
+        self.relief -= cl(q, max(0, -better), CONTRACT)
+        to_creator, to_protocol = earned * self.spread_creator_bps // BPS, earned * self.spread_protocol_bps // BPS
+        self.creator_owed += to_creator
+        self.protocol_owed += to_protocol
+        self.fund += (earned - to_creator - to_protocol) // 2
+        self.relief += (earned - to_creator - to_protocol) // 4
         if reduce and q > (self.contracts(taker) if taker.units and taker.side == (SHORT if buys else LONG) else 0):
             raise Refused("InvalidArgument")
         if buys:
@@ -770,6 +960,7 @@ class Bank:
         if self.owed or self.pool or self.buffer or self.reward:
             raise Refused(119)
         self._sell_coins(self.net_long * SU)
+        self._buy_back(self.net_short)
         self.net_long = self.net_short = self.longs = self.shorts = 0
         self.market, self.mark, self.last = ACTIVE, 0, self.slot
         self.k, self.rem = [0, ZERO, ZERO], [0, 0, 0]

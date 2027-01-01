@@ -6,14 +6,15 @@ import Proofs.Terms
 The vault takes the other side of every position. When the smaller side of the users closes, the vault's own position grows,
 at most to the size of the larger side, and Core asks for the initial margin of it. While the smaller side is empty no closing
 makes that position larger, and the maintenance margin is enough. So the vault's money in Core is never below `must` (I8), and
-nobody waits for it. This file says how `tend` keeps that:
+no closing waits for it. This file says how `tend` keeps that:
 
 1. I8 is enough for every position that the vault can get.
 2. The amounts of `tend` are the formulas of SPEC 6.9 on unbounded numbers, so no sum wrapped.
 3. The price only moves if the vault can pay what it loses and still has what I8 asks for at the new price.
 4. With 15 / 16 of its target in Core the vault can always do that, for every step that its tier allows.
 5. What comes back from Core leaves the initial margin of the larger side there.
-6. What the market's buffer gives back leaves one and a half times of what it should have.
+6. The market's buffer should have six steps of the price on the larger side, but no more than `insured`, which is between 10 and 50 bps
+   of the curve's money, and at least 0.01 SOL. What it gives back leaves one and a half times of that.
 
 What `quote` does for I8 is in `Proofs.Quote`, and what stays in the coin's own vault (I7) in `Proofs.Terms`.
 
@@ -40,8 +41,8 @@ theorem sides_ok {all netLong netShort : Nat} (hl : netLong ≤ all) (hs : netSh
   omega
 
 /- Core's margin for a position of `held` contracts at the price `p`: `rate` bps of what it is worth, rounded up, but at least
-100,000. -/
-def coreMargin (held p rate : Nat) : Nat := if held = 0 then 0 else max 100000 ((worth held p * rate + 9999) / 10 ^ 4)
+0.001 SOL. -/
+def coreMargin (held p rate : Nat) : Nat := if held = 0 then 0 else max 1000000 ((worth held p * rate + 9999) / 10 ^ 4)
 
 /- For every position up to the size of the larger side Core's margin is not above `margin`. -/
 theorem margin_core {held both p rate : Nat} (h : held ≤ both) : coreMargin held p rate ≤ margin both p rate := by
@@ -60,14 +61,14 @@ theorem must_core {held longs shorts p im mm : Nat} (h : held ≤ max longs shor
   unfold rateFor
   split <;> omega
 
-/- A closing of `q` contracts that uses up `other`, the vault's position on one side, and adds the rest to `own`: before it both -/
-/- sides of the users had contracts, and after it `own` is not above the side that nobody closed. -/
+/- A closing of `q` contracts that uses up `other`, the vault's position on one side, and adds the rest to `own`: before it both sides of
+the users had contracts, and after it `own` is not above the side that nobody closed. -/
 private theorem closing_side {side facing own other q : Nat} (h : side + own = facing + other) (hq : q ≤ side) (ho : other < q) :
     0 < side ∧ 0 < facing ∧ own + (q - other) ≤ facing := by omega
 
-/- Whoever is in can always get out. Core asks for the initial margin of the vault's position only if a closing of `q`
-contracts adds to it or turns it round, and with I8 the vault has it: a closing never needs more than the vault has. The first
-line is about longs that close, the second one about shorts. -/
+/- No closing waits for the vault's money. Core asks for the initial margin of the vault's position only if a closing of `q`
+contracts adds to it or turns it round, and with I8 the vault has it. For such a closing the vault pays nothing at once (`quote_pays` in
+`Proofs.Program`), so `equity` is what it has after the fill too. The first line is about longs that close, the second one about shorts. -/
 theorem closing_fits {longs shorts netLong netShort q p im mm equity : Nat} (hsides : longs + netShort = shorts + netLong)
     (h8 : must longs shorts p im mm ≤ equity) :
     (q ≤ longs → netLong < q → coreMargin (netShort + (q - netLong)) p im ≤ equity) ∧
@@ -81,9 +82,9 @@ theorem closing_fits {longs shorts netLong netShort q p im mm equity : Nat} (hsi
     exact Nat.le_trans (margin_core (Nat.le_trans hle (Nat.le_max_left _ _))) h8
 
 /- Core's margin on a side that it has cut against broke positions: it counts a part of a contract as a whole size unit, so
-`size` can be one more than the contracts, and adds half a base unit of USDC for every contract. -/
+`size` can be one more than the contracts, and adds half a lamport for every contract. -/
 def coreMarginCut (size p rate : Nat) : Nat :=
-  max 100000 ((worth size p * rate + 9999) / 10 ^ 4 + (size + 1999999) / (2 * 10 ^ 6))
+  max 1000000 ((worth size p * rate + 9999) / 10 ^ 4 + (size + 1999999) / (2 * 10 ^ 6))
 
 /- The sums in `margin_core_cut`, about plain numbers: `w` is what the side is worth, and `z` that times `im`. -/
 private theorem cut_parts {p both n w : Nat} (hp : 2000 * p ≤ n) (hb : both * 500 ≤ n) (hn : n ≤ w * 10 ^ 6) :
@@ -93,11 +94,11 @@ private theorem cut_parts {p both n w : Nat} (hp : 2000 * p ≤ n) (hb : both * 
   clear hp hb hn
   omega
 private theorem cut_sum {w z p b core : Nat} (hz : z ≤ w * 10 ^ 4) (hcore : core ≤ z + (p + 1) * 10 ^ 4) (hp : p * 2000 ≤ w)
-    (hb : b * 1000 ≤ w) : max 100000 ((core + 9999) / 10 ^ 4 + (b + 1)) ≤ max 100000 ((z + w * 20 + 9999) / 10 ^ 4) := by
+    (hb : b * 1000 ≤ w) : max 1000000 ((core + 9999) / 10 ^ 4 + (b + 1)) ≤ max 1000000 ((z + w * 20 + 9999) / 10 ^ 4) := by
   omega
 
 /- The 20 bps in `margin` are for the sides that Core has cut: they cover its extra as soon as the larger side has 20 coins
-and a contract costs 500 base units. -/
+and a contract costs 500 lamports. -/
 theorem margin_core_cut {size both p rate : Nat} (h : size ≤ both + 1) (hrate : rate ≤ 10 ^ 4) (hboth : 2000 ≤ both)
     (hp : 500 ≤ p) : coreMarginCut size p rate ≤ margin both p rate := by
   have h1 : size * p ≤ both * p + p := by
@@ -120,8 +121,7 @@ theorem margin_core_cut {size both p rate : Nat} (h : size ≤ both + 1) (hrate 
   rw [ite_eq_right (by omega), Nat.mul_add]
   exact Nat.le_trans (Nat.max_le.mpr ⟨Nat.le_max_left _ _, Nat.le_trans (Nat.add_le_add_left h7 _) (Nat.le_max_right _ _)⟩) hsum
 
-/- Whoever is in can get out on such a side too, as long as the larger side has 20 coins and a contract costs 500 base units.
--/
+/- The same is true on such a side, as long as the larger side has 20 coins and a contract costs 500 lamports. -/
 theorem closing_fits_cut {longs shorts netLong netShort q size p im mm equity : Nat}
     (hsides : longs + netShort = shorts + netLong) (h8 : must longs shorts p im mm ≤ equity) (him : im ≤ 10 ^ 4)
     (hboth : 2000 ≤ max longs shorts) (hp : 500 ≤ p) :
@@ -163,9 +163,9 @@ theorem lossOf_ok {raw index entry pnl lost : UInt64} (h : lossOf raw index entr
   exact ⟨by rw [minus_toNat, hall], rfl⟩
 
 /- What the vault's portfolio should have for a side that is worth `size`: the initial margin, rounded up, with a quarter on
-top, and one dollar. -/
+top, and 0.01 SOL. -/
 theorem targetOf_ok {size im target : UInt64} (h : targetOf size im s = .ok target s') :
-    target.toNat = ((size.toNat + size.toNat / 4) * im.toNat + 9999) / 10 ^ 4 + 10 ^ 6 ∧ s' = s := by
+    target.toNat = ((size.toNat + size.toNat / 4) * im.toNat + 9999) / 10 ^ 4 + 10 ^ 7 ∧ s' = s := by
   unfold targetOf at h
   obtain ⟨sum, s1, h1, k1⟩ := bind_ok h
   obtain ⟨hsum, _, rfl⟩ := checkedAdd64_ok h1
@@ -174,7 +174,7 @@ theorem targetOf_ok {size im target : UInt64} (h : targetOf size im s = .ok targ
   obtain ⟨htarget, _, rfl⟩ := checkedAdd64_ok k2
   rw [UInt64.toNat_div, show (4 : UInt64).toNat = 4 from rfl] at hsum
   rw [hsum, show (10000 : UInt64).toNat = 10 ^ 4 from rfl] at hpart
-  rw [show (1000000 : UInt64).toNat = 10 ^ 6 from rfl] at htarget
+  rw [show firstMoney.toNat = 10 ^ 7 from rfl] at htarget
   generalize (size.toNat + size.toNat / 4) * im.toNat = n at hpart ⊢
   exact ⟨by omega, rfl⟩
 
@@ -210,10 +210,13 @@ theorem needFor_ok {held netLong mark next both rate need : UInt64}
     rfl
   · rw [ite_eq_right hc, ite_eq_right fun hn => hc (le_toNat.mpr (by rw [e, hnow]; exact hn)), e]
 
-/- A rise waits exactly if the longs of the users would be worth more than 12% of the curve's money after it. So a long can
-never be paid more than that at a time. Shorts do not hold a rise back, because they pay for it. -/
-theorem tooLarge_ok {longs mark next x wait : UInt64} (h : tooLarge longs mark next x s = .ok wait s') :
-    wait = (if mark.toNat < next.toNat ∧ x.toNat * 1200 / 10 ^ 4 < worth longs.toNat next.toNat then 1 else 0) ∧ s' = s := by
+/- A rise waits exactly if the longs of the users would be more than 12% of the coins that the curve has when it is at that price
+itself, compared as squares: `worth * longs / x` is `longs ^ 2 * next / x` with other units, and at the price `next` the curve
+has `sqrt (x y / next)` coins. So when the price of the curve comes back to the mark, the longs are not worth more than 12% of its
+money, however high it has been. Shorts do not hold a rise back, because they pay for it. -/
+theorem tooLarge_ok {longs mark next x y wait : UInt64} (h : tooLarge longs mark next x y s = .ok wait s') :
+    wait = (if mark.toNat < next.toNat ∧ y.toNat * 144 / 10 ^ 8 < worth longs.toNat next.toNat * longs.toNat / x.toNat
+      then 1 else 0) ∧ s' = s := by
   unfold tooLarge at h
   split at h
   · rename_i hc
@@ -224,14 +227,17 @@ theorem tooLarge_ok {longs mark next x wait : UInt64} (h : tooLarge longs mark n
     rw [le_toNat] at hc
     obtain ⟨all, s1, h1, k1⟩ := bind_ok h
     obtain ⟨hall, rfl⟩ := value_ok h1
-    obtain ⟨most, s2, h2, k2⟩ := bind_ok k1
-    obtain ⟨_, hmost, rfl⟩ := fl_ok h2
-    obtain ⟨rfl, rfl⟩ := pure_ok k2
-    rw [show (1200 : UInt64).toNat = 1200 from rfl, show (10000 : UInt64).toNat = 10 ^ 4 from rfl] at hmost
+    obtain ⟨square, s2, h2, k2⟩ := bind_ok k1
+    obtain ⟨_, hsquare, rfl⟩ := fl_ok h2
+    obtain ⟨most, s3, h3, k3⟩ := bind_ok k2
+    obtain ⟨_, hmost, rfl⟩ := fl_ok h3
+    obtain ⟨rfl, rfl⟩ := pure_ok k3
+    rw [show (144 : UInt64).toNat = 144 from rfl, show (100000000 : UInt64).toNat = 10 ^ 8 from rfl] at hmost
+    rw [hall] at hsquare
     refine ⟨?_, rfl⟩
-    by_cases hw : most < all
-    · rw [ite_eq_left hw, ite_eq_left ⟨by omega, by rw [← hmost, ← hall]; exact lt_toNat.mp hw⟩]
-    · rw [ite_eq_right hw, ite_eq_right fun hn => hw (lt_toNat.mpr (by rw [hmost, hall]; exact hn.2))]
+    by_cases hw : most < square
+    · rw [ite_eq_left hw, ite_eq_left ⟨by omega, by rw [← hmost, ← hsquare]; exact lt_toNat.mp hw⟩]
+    · rw [ite_eq_right hw, ite_eq_right fun hn => hw (lt_toNat.mpr (by rw [hmost, hsquare]; exact hn.2))]
 
 /- The contracts on which the vault gains by a move of the price: a fall is good for it while the users are net long, and a
 rise while they are net short. -/
@@ -337,7 +343,7 @@ private theorem four_up {n b d h m r l u v w : Nat} (hn : n ≤ b + d) (hd : d �
   omega
 
 /- On a side that Core has cut, `all` units share the move of its `contracts`, and the index is rounded against the vault.
-Then Core can book a few base units more than `loss`: what one more size unit loses, and one for every 10 ^ 10 units of the
+Then Core can book a few lamports more than `loss`: what one more size unit loses, and one for every 10 ^ 10 units of the
 position. -/
 theorem lossOf_move_cut {raw index index' entry pnl lost lost' : UInt64} {s1 s1' : SvmState} {contracts all move : Nat}
     (h : lossOf raw index entry pnl s = .ok lost s') (h' : lossOf raw index' entry pnl s1 = .ok lost' s1') (hall : 0 < all)
@@ -390,7 +396,7 @@ theorem tend_keeps {held netLong mark next longs shorts im mm need index index' 
   omega
 
 /- The same on a side that Core has cut, where `all` units (`raw` of them the vault's) share `contracts`. Core rounds more
-there, and as SPEC 5.4 says, `value(1, move) + cl(raw, 1, 10^10)` base units may be missing. -/
+there, and as SPEC 5.4 says, `value(1, move) + cl(raw, 1, 10^10)` lamports may be missing. -/
 theorem tend_keeps_cut {held netLong mark next longs shorts im mm need raw index index' entry pnl lost lost' money : UInt64}
     {s1 s1' s2 s2' : SvmState} {contracts all : Nat} (him : im.toNat ≤ 10 ^ 4) (hmm : mm.toNat ≤ im.toNat) (hall : 0 < all)
     (hheld : held.toNat = raw.toNat * contracts / all) (hlost : lossOf raw index entry pnl s1 = .ok lost s1')
@@ -418,20 +424,20 @@ private theorem two_parts {n p r a b : Nat} (h : n ≤ p + r) (hp : p ≤ a * 10
     n ≤ (a * 10 ^ 4 + b) * 100 := by omega
 private theorem part_up {n a im : Nat} (h : n ≤ a + (im + 20)) :
     (n + 9999) / 10 ^ 4 * 10 ^ 4 ≤ a + im + 20 + 9999 := by omega
-private theorem margin_le (q p im : Nat) : margin q p im ≤ 100000 + (worth q p * (im + 20) + 9999) / 10 ^ 4 := by
+private theorem margin_le (q p im : Nat) : margin q p im ≤ 1000000 + (worth q p * (im + 20) + 9999) / 10 ^ 4 := by
   unfold margin
   split <;> omega
 private theorem add_up {a b c d im lost part keep target : Nat} (him : im ≤ 10 ^ 4) (hloss : lost * 10 ^ 4 ≤ b + 10 ^ 4)
-    (hpart : part * 10 ^ 4 ≤ a + im + 20 + 9999) (hkeep : keep ≤ 100000 + part) (hrule : 64 * (a + b) ≤ 75 * c)
-    (hquarter : c ≤ d * 4 + 3 * im) (htarget : target = (c + d + 9999) / 10 ^ 4 + 10 ^ 6) :
+    (hpart : part * 10 ^ 4 ≤ a + im + 20 + 9999) (hkeep : keep ≤ 1000000 + part) (hrule : 64 * (a + b) ≤ 75 * c)
+    (hquarter : c ≤ d * 4 + 3 * im) (htarget : target = (c + d + 9999) / 10 ^ 4 + 10 ^ 7) :
     lost + keep ≤ target - target / 16 := by omega
 
 /- The arithmetic behind `target_carries`: 15 / 16 of the target are more than the loss in one step of the price and the
-margin after it. All that is lost by rounding is far less than the dollar in the target. -/
+margin after it. The smallest margin and all that is lost by rounding are far less than the 0.01 SOL in the target. -/
 private theorem target_enough {im step after both held mark next size move target : Nat} (him : im ≤ 10 ^ 4)
     (hafter : (10 ^ 4 + step) * (im + 20) ≤ after * 10 ^ 4) (hrule : 64 * (after + step) ≤ 75 * im)
     (hsize : both * mark ≤ size * 10 ^ 6) (hheld : held ≤ both) (hmove : move ≤ mark * step / 10 ^ 4)
-    (hnext : next ≤ mark + mark * step / 10 ^ 4) (htarget : target = ((size + size / 4) * im + 9999) / 10 ^ 4 + 10 ^ 6) :
+    (hnext : next ≤ mark + mark * step / 10 ^ 4) (htarget : target = ((size + size / 4) * im + 9999) / 10 ^ 4 + 10 ^ 7) :
     worth held move + margin both next im ≤ target - target / 16 := by
   have hreach : both * (mark * step / 10 ^ 4) ≤ size * step * 100 := by
     refine Nat.le_of_mul_le_mul_right (c := 10 ^ 4) ?_ (by decide)
@@ -478,7 +484,7 @@ theorem target_carries {im mm liq step maxLong maxShort q top size target held n
     (hdown : mark.toNat ≤ next.toNat + mark.toNat * step.toNat / 10 ^ 4)
     (hup : next.toNat ≤ mark.toNat + mark.toNat * step.toNat / 10 ^ 4)
     (hequity : target.toNat - target.toNat / 16 ≤ equity) : need.toNat ≤ equity := by
-  obtain ⟨_, _, _, him, _, hrule, _⟩ := tierOk_ok hterms
+  obtain ⟨_, _, _, _, him, _, hrule, _⟩ := tierOk_ok hterms
   obtain ⟨hworth, _⟩ := value_ok hsize
   obtain ⟨ht, _⟩ := targetOf_ok htarget
   obtain ⟨hneed, _⟩ := needFor_ok h (by omega)
@@ -492,19 +498,19 @@ theorem target_carries {im mm liq step maxLong maxShort q top size target held n
   have hless := margin_mono (Nat.le_refl both.toNat) (Nat.le_refl next.toNat) hrate
   split at hneed <;> omega
 
-/- The same for the price that step 2 gives. While nobody holds a position (`used` is 0) that price can be any, but then the
-vault needs nothing. -/
+/- The same for the price that step 2 gives, wherever the exit price is. While nobody holds a position (`used` is 0) that price can be any,
+but then the vault needs nothing. -/
 theorem nextPrice_carried
-    {im mm liq step maxLong maxShort q top size target held netLong x y mark passed used next both rate need : UInt64}
+    {im mm liq step maxLong maxShort q top size target held netLong exit mark passed used next both rate need : UInt64}
     {s1 s1' s2 s2' s3 s3' s4 s4' : SvmState} {equity : Nat}
     (hterms : tierOk im mm liq step maxLong maxShort s1 = .ok () s1')
     (hsize : value q top s2 = .ok size s2') (htarget : targetOf size im s3 = .ok target s3')
-    (hnext : nextPrice x y mark step passed used s4 = .ok next s4')
+    (hnext : nextPrice exit mark step passed used s4 = .ok next s4')
     (h : needFor held netLong mark next both rate s = .ok need s') (hrate : rate.toNat ≤ im.toNat)
     (hq : both.toNat ≤ q.toNat) (htop : mark.toNat ≤ top.toNat) (hheld : held.toNat ≤ both.toNat)
     (hused : used = 0 → both.toNat = 0)
     (hequity : target.toNat - target.toNat / 16 ≤ equity) : need.toNat ≤ equity := by
-  obtain ⟨hstep, _, _, him, _⟩ := tierOk_ok hterms
+  obtain ⟨_, _, _, _, him, _⟩ := tierOk_ok hterms
   by_cases h0 : used = 0
   · obtain ⟨hneed, _⟩ := needFor_ok h (by omega)
     have hb := hused h0
@@ -515,30 +521,29 @@ theorem nextPrice_carried
     have h2 : margin both.toNat next.toNat rate.toNat = 0 := ite_eq_left hb
     rw [h1, h2, ite_eq_left (Nat.zero_le _)] at hneed
     omega
-  · have hreach := nextPrice_reach hnext h0
-    have hle := Nat.div_le_div_right (c := 10 ^ 4) (Nat.mul_le_mul_left mark.toNat (stepNow_range passed hstep).2)
-    exact target_carries hterms hsize htarget h hrate hq htop hheld (by omega) (by omega) hequity
+  · obtain ⟨hdown, hup⟩ := (nextPrice_step hnext h0).1
+    exact target_carries hterms hsize htarget h hrate hq htop hheld hdown hup hequity
 
-/- After step 4 the vault has 15 / 16 of its target, or the coin's vault has less than five cents of spare money left. So a
+/- After step 4 the vault has 15 / 16 of its target, or the coin's vault has less than 0.0005 SOL of spare money left. So a
 price can only wait for money if there is none. `paid` is what step 4 pays: all that is missing or all that is spare, but
-nothing if a sixteenth or less is missing, and nothing below 50,000. -/
+nothing if a sixteenth or less is missing, and nothing below 0.0005 SOL. -/
 theorem fund_enough {size im target equity spare : UInt64} (htarget : targetOf size im s = .ok target s') :
     let missing := minus target equity
     let a := lesser missing spare
-    let paid := if missing ≤ target / 16 then 0 else if a < 50000 then 0 else a
-    target.toNat - target.toNat / 16 ≤ equity.toNat + paid.toNat ∨ spare.toNat - paid.toNat < 50000 := by
+    let paid := if missing ≤ target / 16 then 0 else if a < leastMove then 0 else a
+    target.toNat - target.toNat / 16 ≤ equity.toNat + paid.toNat ∨ spare.toNat - paid.toNat < 500000 := by
   intro missing a paid
   obtain ⟨ht, _⟩ := targetOf_ok htarget
   have hm : missing.toNat = target.toNat - equity.toNat := minus_toNat _ _
   have ha : a.toNat = min missing.toNat spare.toNat := lesser_toNat _ _
   have hpart : (target / 16).toNat = target.toNat / 16 := UInt64.toNat_div _ _
-  have hpaid : paid.toNat = if missing.toNat ≤ target.toNat / 16 then 0 else if a.toNat < 50000 then 0 else a.toNat := by
-    show (if missing ≤ target / 16 then (0 : UInt64) else if a < 50000 then 0 else a).toNat = _
+  have hpaid : paid.toNat = if missing.toNat ≤ target.toNat / 16 then 0 else if a.toNat < 500000 then 0 else a.toNat := by
+    show (if missing ≤ target / 16 then (0 : UInt64) else if a < leastMove then 0 else a).toNat = _
     rw [← hpart]
     split <;> rename_i h1 <;> rw [le_toNat] at h1
     · rw [ite_eq_left h1]; rfl
     · rw [ite_eq_right h1]
-      split <;> rename_i h2 <;> rw [lt_toNat, show (50000 : UInt64).toNat = 50000 from rfl] at h2
+      split <;> rename_i h2 <;> rw [lt_toNat, show leastMove.toNat = 500000 from rfl] at h2
       · rw [ite_eq_left h2]; rfl
       · rw [ite_eq_right h2]
   generalize (size.toNat + size.toNat / 4) * im.toNat = n at ht
@@ -564,12 +569,28 @@ theorem surplus_keeps {missing above capital equity own both mark im keep : UInt
 
 /-! ## 6. The market's buffer -/
 
-/- What the market's buffer should have: three steps of the price on all contracts of the larger side, rounded up, but at
-most 30 bps of the curve's money, and at least one dollar. A tier has a step of at most 1000, so the product with 3 does not
-wrap. -/
-theorem bufferFor_ok {q top step x want : UInt64} (h : bufferFor q top step x s = .ok want s')
-    (hstep : 3 * step.toNat < 2 ^ 64) :
-    want.toNat = max (10 ^ 6) (min ((worth q.toNat top.toNat * (3 * step.toNat) + 9999) / 10 ^ 4) (x.toNat * 30 / 10 ^ 4)) ∧
+/- The limit for what the market's buffer should have: a two hundredth of `im` bps of the curve's money, rounded down. After every `tend`
+the fund behind it has no more than what the buffer lacks of this (`trimFund_ok`). -/
+def insured (x im : Nat) : Nat := x * im / (2 * 10 ^ 6)
+
+/- The program's `insuredOf` is the formula. -/
+theorem insuredOf_ok {x im most : UInt64} (h : insuredOf x im s = .ok most s') : most.toNat = insured x.toNat im.toNat ∧ s' = s := by
+  obtain ⟨_, hmost, hs⟩ := fl_ok h
+  exact ⟨hmost, hs⟩
+
+/- That is 10 bps of the curve's money for an initial margin of 20%, the lowest that a tier can have, and 50 bps for one of 100%. -/
+theorem insured_range {x im : Nat} (hleast : 2000 ≤ im) (him : im ≤ 10 ^ 4) :
+    x * 10 / 10 ^ 4 ≤ insured x im ∧ insured x im ≤ x * 50 / 10 ^ 4 := by
+  have h1 := Nat.mul_le_mul_left x hleast
+  have h2 := Nat.mul_le_mul_left x him
+  unfold insured
+  omega
+
+/- What the market's buffer should have: six steps of the price on all contracts of the larger side, rounded up, but no more than
+`insured`, and at least 0.01 SOL. A tier has a step of at most 1000, so the product with 6 does not wrap. -/
+theorem bufferFor_ok {q top step x im want : UInt64} (h : bufferFor q top step x im s = .ok want s')
+    (hstep : 6 * step.toNat < 2 ^ 64) :
+    want.toNat = max (10 ^ 7) (min ((worth q.toNat top.toNat * (6 * step.toNat) + 9999) / 10 ^ 4) (insured x.toNat im.toNat)) ∧
     s' = s := by
   unfold bufferFor at h
   obtain ⟨all, s1, h1, k1⟩ := bind_ok h
@@ -577,22 +598,22 @@ theorem bufferFor_ok {q top step x want : UInt64} (h : bufferFor q top step x s 
   obtain ⟨part, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨_, hpart, rfl⟩ := cl_ok h2
   obtain ⟨most, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨_, hmost, rfl⟩ := fl_ok h3
+  obtain ⟨hmost, rfl⟩ := insuredOf_ok h3
   obtain ⟨rfl, rfl⟩ := pure_ok k3
-  rw [hall, show (3 * step).toNat = 3 * step.toNat from mul_toNat hstep, show (10000 : UInt64).toNat = 10 ^ 4 from rfl]
+  rw [hall, show (6 * step).toNat = 6 * step.toNat from mul_toNat hstep, show (10000 : UInt64).toNat = 10 ^ 4 from rfl]
     at hpart
-  rw [show (30 : UInt64).toNat = 30 from rfl, show (10000 : UInt64).toNat = 10 ^ 4 from rfl] at hmost
-  generalize worth q.toNat top.toNat * (3 * step.toNat) = n at hpart ⊢
+  generalize worth q.toNat top.toNat * (6 * step.toNat) = n at hpart ⊢
   rw [larger_toNat, lesser_toNat, hmost, show part.toNat = (n + 9999) / 10 ^ 4 by omega,
-    show (1000000 : UInt64).toNat = 10 ^ 6 from rfl]
+    show firstMoney.toNat = 10 ^ 7 from rfl]
   exact ⟨rfl, rfl⟩
 
 /- One and a half times of that is what step 3 fills the buffer up to, and what step 9 leaves in it. The sum does not wrap,
-because 30 bps of the curve's money are far from the end of a word. -/
-theorem bufferFor_half {q top step x want : UInt64} (h : bufferFor q top step x s = .ok want s')
-    (hstep : 3 * step.toNat < 2 ^ 64) : (want + want / 2).toNat = want.toNat + want.toNat / 2 := by
+because 50 bps of the curve's money are far from the end of a word. -/
+theorem bufferFor_half {q top step x im want : UInt64} (h : bufferFor q top step x im s = .ok want s')
+    (hstep : 6 * step.toNat < 2 ^ 64) (him : im.toNat ≤ 10 ^ 4) : (want + want / 2).toNat = want.toNat + want.toNat / 2 := by
   obtain ⟨hwant, _⟩ := bufferFor_ok h hstep
   have hx := x.toNat_lt
+  have hmost : insured x.toNat im.toNat ≤ x.toNat * 10 ^ 4 / (2 * 10 ^ 6) := Nat.div_le_div_right (Nat.mul_le_mul_left _ him)
   have hpart : (want / 2).toNat = want.toNat / 2 := UInt64.toNat_div want 2
   rw [add_toNat (by omega), hpart]
 

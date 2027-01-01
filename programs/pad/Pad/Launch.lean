@@ -26,8 +26,10 @@ transaction can write the coin's name before. -/
   storeU8 data 34 0
   call accs (shape 2 1 35 0) (w 1) data 0
 
-/- A mint that can be launched: no coin exists, only the creator can make some, and nobody can freeze. -/
+/- A mint that can be launched: no coin exists, only the creator can make some, and nobody can freeze. Its key is above the one of wrapped
+SOL, which begins with 6: so SOL is the first token of the pool on Raydium. -/
 @[noinline] def mintOk (mint token creator : AccountView) : SolanaM Unit := do
+  SolanaM.require (6 < (← loadU8 (AccountView.keyPtr mint) 0)) E.mint
   requireOwner mint (AccountView.keyPtr token) E.mint
   SolanaM.require ((← AccountView.dataLen mint) == 82) E.mint
   let m := AccountView.dataPtr mint
@@ -53,7 +55,7 @@ transaction can write the coin's name before. -/
   pubkeyCopy (d + Coin.mint) (AccountView.keyPtr (← account accs 2))
   pubkeyCopy (d + Coin.creator) (AccountView.keyPtr (← account accs 0))
   pubkeyCopy (d + Coin.coinVault) (AccountView.keyPtr (← account accs 4))
-  pubkeyCopy (d + Coin.usdcVault) (AccountView.keyPtr (← account accs 5))
+  pubkeyCopy (d + Coin.solVault) (AccountView.keyPtr (← account accs 5))
   pubkeyCopy (d + Coin.older) (c + Config.newest)
   let x0 ← loadU64 c Config.x0
   let y0 ← loadU64 c Config.y0
@@ -62,6 +64,7 @@ transaction can write the coin's name before. -/
   storeU64 d Coin.x0 x0
   storeU64 d Coin.yEnd (y0 - (← loadU64 c Config.sale))
   storeU64 d Coin.lp (← loadU64 c Config.lp)
+  storeU64 d Coin.out (← loadU64 c Config.out)
   storeU64 d Coin.stock (← loadU64 c Config.stock)
   storeU64 d Coin.tier tier
   copyWords (d + Coin.feeBps) (c + Config.fees) 7
@@ -71,6 +74,7 @@ transaction can write the coin's name before. -/
   storeU64 d Coin.number number
   storeU64 d Coin.bump bump
   storeU64 d Coin.handBump handBump
+  storeU64 d Coin.fund firstMoney /- the first money for the market's buffer -/
   storeU64 c Config.launches number
   pubkeyCopy (c + Config.newest) (AccountView.keyPtr (← account accs 2))
   sysLog64 101 number tier x0 y0
@@ -95,7 +99,7 @@ transaction can write the coin's name before. -/
   create accs (new 3 8) address prog prog Coin.size
   let bump ← loadU64 address 24
   makeVault accs 4 2 tagCoinVault prog
-  makeVault accs 5 6 tagUsdcVault prog
+  makeVault accs 5 6 tagSolVault prog
   let data ← room
   /- MintTo, all coins -/
   storeU8 data 0 7
@@ -117,6 +121,15 @@ transaction can write the coin's name before. -/
     let n ← checkedMul64 held 10000
     putCurve d (← sellCoins (← loadU64 d Coin.x) (← loadU64 d Coin.y) (← loadU64 d Coin.stock) n)
 
+/- The vault buys back coins that it had sold for `gone` contracts of net shorts. Otherwise it would have fewer with every short that goes
+broke, and who presses the price down, opens a short and lets it die could buy them there. -/
+@[noinline] def takeBack (d gone : UInt64) : SolanaM Unit := do
+  if gone != 0 then
+    let x ← loadU64 d Coin.x
+    let y ← loadU64 d Coin.y
+    let n ← backFor gone (← loadU64 d Coin.mark) x y (← loadU64 d Coin.yEnd)
+    putCurve d (← buyCoins x y (← loadU64 d Coin.stock) n)
+
 /- The data of Core's op 2: the terms of SPEC 3. The coin account gets what the market pays out, and it has the key of the
 bankruptcy buffer. -/
 @[noinline] def marketTerms (data d coinKey : Ptr) : SolanaM Unit := do
@@ -128,7 +141,7 @@ bankruptcy buffer. -/
   storeU64 data 33 (← loadU64 d Coin.step)
   storeU64 data 41 10000000000          /- the most open interest -/
   storeU64 data 49 1512000              /- the oldest price -/
-  storeU64 data 57 100000               /- the smallest margin -/
+  storeU64 data 57 leastMargin
   storeU64 data 65 0                    /- no funding -/
   storeU64 data 73 0                    /- nothing is lent for gains -/
   pubkeyCopy (data + 81) coinKey
@@ -144,6 +157,7 @@ bankruptcy buffer. -/
   let market ← account accs 4
   let core ← account accs 8
   releaseCoins d (← loadU64 d Coin.netLong)
+  takeBack d (← loadU64 d Coin.netShort)
   zeroWords d Coin.netLong 4
   storeU64 d Coin.mark 0
   storeU64 d Coin.marketId (← AccountView.readDataU64 dex Dex.nextMarketId)

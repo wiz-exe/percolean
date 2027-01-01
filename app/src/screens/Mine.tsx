@@ -1,18 +1,19 @@
 "use client";
 
-import { actions, equityOf, marginsOf, PublicKey, quoteSell, readDesk, sold } from "percolean-sdk";
+import { actions, type CoinState, equityOf, marginsOf, PublicKey, readDesk, sizeIn, sold, venues } from "percolean-sdk";
 import { useMemo, useState } from "react";
 import { useConnection } from "@solana/wallet-adapter-react";
-import { useAbout, useCoins, useEntries, useHoldings, useLaunchpad, useTrader } from "@/chain/reads";
+import { hasMoved, useAbout, useCoins, useEntries, useHoldings, useLaunchpad, usePools, useTrader } from "@/chain/reads";
+import { latestSlot } from "@/chain/latest";
 import { useSend } from "@/chain/send";
 import { useStored } from "@/components/hooks";
 import { Portfolio } from "@/components/Portfolio";
 import type { Sending } from "@/components/types";
 import { BUTTON } from "@/components/ui";
 import { useAccount } from "@/components/Wallet";
-import { dollars } from "@/lib/format";
+import { sol } from "@/lib/format";
 import { IS_OPEN } from "@/lib/network";
-import { freeOf, positionRow } from "@/lib/orders";
+import { feesOf, freeOf, positionRow } from "@/lib/orders";
 
 /// The portfolio of the connected wallet.
 export function Mine() {
@@ -48,14 +49,19 @@ function Open() {
 
   const states = useMemo(() => new Map(coins.data?.map((state) => [state.coin.mint.toBase58(), state])), [coins.data]);
   const { account, user } = trader.data ?? {};
+  const isMine = ({ coin }: CoinState, mint: string) =>
+    (held.data?.[mint] ?? 0n) > 0n || (!!user && coin.creator.equals(user)) || (!!account && sizeIn(account, coin.marketId) !== 0n);
+  const pools = usePools([...states].flatMap(([mint, state]) => (hasMoved(state) && isMine(state, mint) ? [mint] : [])));
   const painted = (mint: string) => Number(sold(states.get(mint)!.coin)) / 10_000;
 
-  const balance = account && { equity: equityOf(account), used: marginsOf(account).initial, free: freeOf(account), wallet: trader.data?.usdc ?? 0n };
+  const balance = trader.data &&
+    account && { equity: equityOf(account), used: marginsOf(account).initial, free: freeOf(account), wallet: trader.data.lamports };
   const positions =
     trader.data && about
       ? [...trader.data.mints].flatMap(([id, key]) => {
           const mint = key.toBase58();
-          const row = states.has(mint) && positionRow(about(mint), trader.data.account, id, entries[String(id)]);
+          const state = states.get(mint);
+          const row = state && positionRow(about(mint), trader.data.account, state, entries[String(id)], pools[mint] ?? null);
           return row ? [{ ...row, sold: painted(mint) }] : [];
         })
       : undefined;
@@ -65,16 +71,21 @@ function Open() {
           .filter((mint) => (held.data[mint] ?? 0n) > 0n)
           .map((mint) => {
             const amount = held.data[mint];
-            const sale = quoteSell({ ...states.get(mint)!, cash: 1n << 60n }, amount);
+            // what backs longs and shorts now comes back, and it is not about a sale in this moment
+            const sale = venues.sellAt({ ...states.get(mint)!, cash: 1n << 60n }, pools[mint] ?? null, amount);
             return { ...about(mint), sold: painted(mint), coins: amount, worth: "error" in sale ? 0n : sale.paid };
           })
           .sort((a, b) => (b.worth > a.worth ? 1 : b.worth < a.worth ? -1 : 0))
       : undefined;
   const launched =
-    about && coins.data && user
+    about && coins.data && trader.data && pad.data
       ? coins.data
-          .filter(({ coin }) => coin.creator.equals(user))
-          .map(({ coin }) => ({ ...about(coin.mint.toBase58()), sold: Number(sold(coin)) / 10_000, owed: coin.creatorOwed }))
+          .filter(({ coin }) => coin.creator.equals(trader.data.user))
+          .map((state) => {
+            const mint = state.coin.mint.toBase58();
+            const fees = feesOf(pad.data.at, { state, trader: trader.data, raydium: pools[mint] ?? null });
+            return { ...about(mint), sold: painted(mint), fees };
+          })
       : undefined;
 
   const failed = coins.isError || trader.isError || held.isError;
@@ -84,21 +95,32 @@ function Open() {
       positions={positions}
       holdings={holdings}
       launched={launched}
+      foreign={!!trader.data && trader.data.foreign.length > 0}
       failed={failed}
       onRetry={() => void Promise.all([coins.refetch(), trader.refetch(), held.refetch()])}
       sending={sending}
-      onDeposit={async (amount) => !!pad.data && !!trader.data && send(show("money"), () => actions.deposit(pad.data.at, trader.data, amount), `Deposited ${dollars(amount)}.`)}
-      onWithdraw={async (amount) => !!pad.data && !!trader.data && send(show("money"), () => actions.withdraw(pad.data.at, trader.data, amount), `Withdrew ${dollars(amount)}.`)}
+      onDeposit={async (amount) => {
+        if (!pad.data || !trader.data) return false;
+        return send(show("money"), () => actions.deposit(pad.data.at, trader.data, amount), `Deposited ${sol(amount)}.`);
+      }}
+      onWithdraw={async (amount) => {
+        if (!pad.data || !trader.data) return false;
+        return send(show("money"), () => actions.withdraw(pad.data.at, trader.data, amount), `Withdrew ${sol(amount)}.`);
+      }}
       onClose={async (position) => {
         if (!pad.data || !user) return false;
         const { at } = pad.data;
-        const close = async () => actions.close(at, await readDesk(connection, at, new PublicKey(position.mint), user), { slippageBps: BigInt(slippage) });
-        return send(show(`close ${position.mint}`), close, `Closed ${position.name} ${position.side} ${dollars(position.size)}.`);
+        const close = async () => {
+          const desk = await readDesk(connection, at, new PublicKey(position.mint), user, latestSlot());
+          return actions.close(at, desk, { slippageBps: BigInt(slippage) });
+        };
+        return send(show(`close ${position.mint}`), close, `Closed ${position.name} ${position.side} ${sol(position.size)}.`);
       }}
-      onClaim={async ({ mint, owed }) => {
+      onClaim={async ({ mint, fees }) => {
         const state = states.get(mint);
         if (!pad.data || !trader.data || !state) return false;
-        return send(show(`claim ${mint}`), () => actions.claimCreator(pad.data.at, state, trader.data), `Claimed ${dollars(owed)}.`);
+        const claim = () => actions.claimCreator(pad.data.at, state, trader.data, pools[mint] ?? null);
+        return send(show(`claim ${mint}`), claim, `Claimed ${sol(fees)}.`);
       }}
     />
   );

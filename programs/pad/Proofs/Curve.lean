@@ -9,7 +9,7 @@ for everybody whose money or coins are in a coin:
 1. The product of the reserves never falls (I3). So nobody gets money out of the curve by trading to and fro.
 2. Nobody pays more than he offered, nobody gets more than there is, and a fee is divided without a rest.
 3. The sale ends exactly at `yEnd` (I4).
-4. The step from curve to pool does not lower the price, and it cannot fail.
+4. The step from curve to the coin's own pool does not lower the price, and it cannot fail.
 5. No coin appears and none is lost (I1, I2).
 
 All theorems are about the functions that the program is compiled from, and about every success of them. `s` and `s'` are
@@ -110,7 +110,7 @@ theorem feeOf_parts {sum feeBps vaultBps creatorBps minFee : UInt64} {f : Fee}
   obtain ⟨_, _, hle, hrest, _⟩ := feeOf_ok h
   omega
 
-/- The holders can never claim more money than the curve has. -/
+/- The holders can never claim more money than the curve has. What waits for Raydium is not a part of it. -/
 theorem claimOf_le {x y yEnd lp stock claim : UInt64} (h : claimOf x y yEnd lp stock s = .ok claim s') :
     claim.toNat ≤ x.toNat := by
   obtain ⟨_, _, hd, hclaim, _⟩ := claimOf_ok h
@@ -132,7 +132,7 @@ theorem spotBuy_left {x y yEnd status amount : UInt64} {b : Bought}
     rw [← hb.2.1] at hn
     omega
 
-/- The buyer of the last coins gets all that are left for sale and not one of those that are kept for the pool. -/
+/- The buyer of the last coins gets all that are left for sale and not one of those that are kept for the two pools. -/
 theorem spotBuy_last {x y yEnd status amount : UInt64} {b : Bought}
     (h : spotBuy x y yEnd status amount s = .ok b s') (hl : b.last = 1) :
     status = 1 ∧ y.toNat - b.out.toNat = yEnd.toNat := by
@@ -169,7 +169,8 @@ theorem buyCoins_end {x y stock n : UInt64} {c : Curve} (h : buyCoins x y stock 
 
 /-! ## 4. From curve to pool
 
-A coin costs `x / y`. So "`a / b` is not above `c / d`" is written `a * d ≤ c * b`. -/
+A coin costs `x / y`. So "`a / b` is not above `c / d`" is written `a * d ≤ c * b`. `x0` is the money that does not go into the coin's own
+pool: the virtual money, and the part of what the sale brought that waits for Raydium. `lp` are the coins that are kept for this pool. -/
 
 /- The price does not fall when the pool opens: a coin costs at least as much as at the end of the sale. -/
 theorem openPool_price {x y x0 lp stock : UInt64} {c : Curve} (h : openPool x y x0 lp stock s = .ok c s') :
@@ -198,7 +199,7 @@ theorem openPool_not_empty {x y x0 lp stock : UInt64} {c : Curve} (h : openPool 
   exact ⟨Nat.pos_of_mul_pos_right hprice, hy⟩
 
 /- If the product did not fall since the launch, at least as many coins fit the price at the end of the sale as the config
-counted on. -/
+counted on. These are the coins of both pools together. -/
 theorem pool_fits {x0 sale x y : Nat} (hy : 0 < y) (hx : x0 * (y + sale) ≤ x * y) :
     x0 ≤ x ∧ x0 * sale / y * y / (x0 + x0 * sale / y) ≤ (x - x0) * y / x := by
   have hle : x0 ≤ x := Nat.le_of_mul_le_mul_right (Nat.le_trans (Nat.mul_le_mul_left x0 (Nat.le_add_right y sale)) hx) hy
@@ -219,31 +220,64 @@ theorem pool_fits {x0 sale x y : Nat} (hy : 0 < y) (hx : x0 * (y + sale) ≤ x *
     Nat.mul_comm more]
   omega
 
-/- The buy of the last coins cannot fail because of the pool. If `curveOk` accepted the numbers of the launch and the product
-did not fall since then, the pool opens and gets at least one whole coin. -/
-theorem openPool_succeeds {x0 y0 sale lp stock0 : UInt64} {u : Unit}
-    (hc : curveOk x0 y0 sale lp stock0 s = .ok u s') {x y stock : UInt64} (hy : y.toNat = y0.toNat - sale.toNat)
-    (hx : x0.toNat * y0.toNat ≤ x.toNat * y.toNat) (hstock : stock.toNat + lp.toNat ≤ 10 ^ 15) (t : SvmState) :
-    ∃ c, openPool x y x0 lp stock t = .ok c t ∧ 10 ^ 6 ≤ c.y.toNat := by
+/- The two pools share the money of the sale (`real`) like the coins that are kept for them, and the part for Raydium is rounded down. So if
+`fits` coins fit the price with all of the money, and that is nine tenths of the kept coins, nine tenths of `lp` fit it with the rest. -/
+private theorem rest_fits {real x y lp out fits : Nat} (hboth : 0 < lp + out) (hx : 0 < x) (hfits : fits * x ≤ real * y)
+    (hnine : 9 * (lp + out) ≤ 10 * fits) : 9 * lp / 10 ≤ (real - real * out / (lp + out)) * y / x := by
+  rw [Nat.le_div_iff_mul_le hx]
+  have hpart := Nat.div_mul_le_self (real * out) (lp + out)
+  generalize real * out / (lp + out) = money at hpart ⊢
+  have h1 : real * lp ≤ (real - money) * (lp + out) := by
+    rw [Nat.sub_mul, Nat.mul_add]
+    omega
+  have h2 : 9 * lp * x * (lp + out) ≤ 10 * ((real - money) * y) * (lp + out) :=
+    calc 9 * lp * x * (lp + out) = lp * x * (9 * (lp + out)) := by ac_rfl
+      _ ≤ lp * x * (10 * fits) := Nat.mul_le_mul_left _ hnine
+      _ = 10 * lp * (fits * x) := by ac_rfl
+      _ ≤ 10 * lp * (real * y) := Nat.mul_le_mul_left _ hfits
+      _ = 10 * y * (real * lp) := by ac_rfl
+      _ ≤ 10 * y * ((real - money) * (lp + out)) := Nat.mul_le_mul_left _ h1
+      _ = 10 * ((real - money) * y) * (lp + out) := by ac_rfl
+  have h3 := Nat.le_of_mul_le_mul_right h2 hboth
+  have h4 := Nat.mul_le_mul_right x (Nat.div_mul_le_self (9 * lp) 10)
+  rw [Nat.mul_right_comm] at h4
+  omega
+
+/- The buy of the last coins cannot fail because of the coin's own pool. If `curveOk` accepted the numbers of the launch and the product
+did not fall since then, this pool opens with the money that does not wait for Raydium. It gets nine tenths of the coins that are kept for
+it, or more. `gone` is the virtual money and the part for Raydium together, as `partFor` divides what the sale brought. -/
+theorem openPool_succeeds {x0 y0 sale lp out stock0 : UInt64} {u : Unit}
+    (hc : curveOk x0 y0 sale lp out stock0 s = .ok u s') {x y gone stock : UInt64} (hy : y.toNat = y0.toNat - sale.toNat)
+    (hx : x0.toNat * y0.toNat ≤ x.toNat * y.toNat)
+    (hgone : gone.toNat = x0.toNat + (x.toNat - x0.toNat) * out.toNat / (lp.toNat + out.toNat))
+    (hstock : stock.toNat + lp.toNat ≤ 10 ^ 15) (t : SvmState) :
+    ∃ c, openPool x y gone lp stock t = .ok c t ∧ 9 * lp.toNat / 10 ≤ c.y.toNat ∧ 0 < c.y.toNat := by
   unfold curveOk at hc
   obtain ⟨_, s1, h1, k1⟩ := bind_ok hc
   obtain ⟨hsale, rfl⟩ := require_ok h1
   obtain ⟨_, s2, h2, k2⟩ := bind_ok k1
   obtain ⟨_, rfl⟩ := require_ok h2
   obtain ⟨_, s3, h3, k3⟩ := bind_ok k2
-  obtain ⟨_, rfl⟩ := require_ok h3
-  obtain ⟨raise, s4, h4, k4⟩ := bind_ok k3
-  obtain ⟨hd, hraise, rfl⟩ := fl_ok h4
-  obtain ⟨sum, s5, h5, k5⟩ := bind_ok k4
-  obtain ⟨hsum, _, rfl⟩ := checkedAdd64_ok h5
-  obtain ⟨planned, s6, h6, k6⟩ := bind_ok k5
-  obtain ⟨_, hplanned, rfl⟩ := fl_ok h6
-  obtain ⟨_, s7, h7, _⟩ := bind_ok k6
-  obtain ⟨hlp, rfl⟩ := require_ok h7
-  simp only [Bool.and_eq_true, decide_eq_true_eq, le_toNat, lt_toNat] at hsale hlp
+  obtain ⟨hboth, rfl⟩ := require_ok h3
+  obtain ⟨_, s4, h4, k4⟩ := bind_ok k3
+  obtain ⟨_, rfl⟩ := require_ok h4
+  obtain ⟨raise, s5, h5, k5⟩ := bind_ok k4
+  obtain ⟨hd, hraise, rfl⟩ := fl_ok h5
+  obtain ⟨sum, s6, h6, k6⟩ := bind_ok k5
+  obtain ⟨hsum, _, rfl⟩ := checkedAdd64_ok h6
+  obtain ⟨planned, s7, h7, k7⟩ := bind_ok k6
+  obtain ⟨_, hplanned, rfl⟩ := fl_ok h7
+  obtain ⟨_, s8, h8, _⟩ := bind_ok k7
+  obtain ⟨hnine, rfl⟩ := require_ok h8
+  simp only [Bool.and_eq_true, decide_eq_true_eq, le_toNat, lt_toNat, UInt64.reduceToNat] at hsale hboth hnine
   have hsale := hsale.1.2
-  obtain ⟨hcoin, hlp⟩ := hlp
-  rw [show (1000000 : UInt64).toNat = 1000000 from rfl] at hcoin
+  obtain ⟨⟨⟨hlp, hlp'⟩, hout⟩, hout'⟩ := hboth
+  rw [show supply.toNat = 10 ^ 15 from rfl] at hlp' hout'
+  obtain ⟨⟨_, hmost⟩, hnine⟩ := hnine
+  have hall : (lp + out).toNat = lp.toNat + out.toNat := add_toNat (by omega)
+  rw [hall] at hmost
+  rw [show (9 * (lp + out)).toNat = 9 * (lp + out).toNat from mul_toNat (show 9 * (lp + out).toNat < 2 ^ 64 by omega), hall,
+    show (10 * planned).toNat = 10 * planned.toNat from mul_toNat (show 10 * planned.toNat < 2 ^ 64 by omega)] at hnine
   rw [sub_toNat (Nat.le_of_lt hsale), ← hy] at hd hraise hplanned
   rw [hsum, hraise] at hplanned
   obtain ⟨hx0, hmore⟩ := pool_fits hd (by rw [show y.toNat + sale.toNat = y0.toNat by omega]; exact hx)
@@ -252,73 +286,81 @@ theorem openPool_succeeds {x0 y0 sale lp stock0 : UInt64} {u : Unit}
     refine Nat.pos_of_ne_zero fun h => ?_
     rw [h, Nat.div_zero] at hmore
     omega
-  have hlt : (x.toNat - x0.toNat) * y.toNat / x.toNat < 2 ^ 64 :=
+  have hmany := rest_fits (real := x.toNat - x0.toNat) (lp := lp.toNat) (out := out.toNat) (by omega) hpos
+    (Nat.le_trans (Nat.mul_le_mul_right _ hmore) (Nat.div_mul_le_self _ _)) hnine
+  have hpart : (x.toNat - x0.toNat) * out.toNat / (lp.toNat + out.toNat) ≤ x.toNat - x0.toNat :=
+    Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact Nat.mul_le_mul_right _ (Nat.le_add_left _ _))
+  have hle : gone.toNat ≤ x.toNat := by omega
+  rw [show x.toNat - x0.toNat - (x.toNat - x0.toNat) * out.toNat / (lp.toNat + out.toNat) = x.toNat - gone.toNat by omega] at hmany
+  have hlt : (x.toNat - gone.toNat) * y.toNat / x.toNat < 2 ^ 64 :=
     Nat.lt_of_le_of_lt (Nat.div_le_of_le_mul (Nat.mul_le_mul_right _ (Nat.sub_le _ _))) y.toNat_lt
   have hfits := UInt64.toNat_ofNat_of_lt' hlt
-  generalize UInt64.ofNat ((x.toNat - x0.toNat) * y.toNat / x.toNat) = fits at hfits
+  generalize UInt64.ofNat ((x.toNat - gone.toNat) * y.toNat / x.toNat) = fits at hfits
   have hkept := lesser_toNat lp fits
   have hrest := sub_toNat (a := lp) (b := lesser lp fits) (by omega)
-  have e1 : (checkedSub64 x x0 : SolanaM UInt64) t = .ok (x - x0) t := by rw [checkedSub64_eq, ite_eq_left hx0]
-  have e2 : fl (x - x0) y x t = .ok fits t :=
-    (LeanSVM.Math.mulDiv64_ok_iff ..).mpr ⟨hpos, by rw [hfits, sub_toNat hx0], rfl⟩
+  have e1 : (checkedSub64 x gone : SolanaM UInt64) t = .ok (x - gone) t := by rw [checkedSub64_eq, ite_eq_left hle]
+  have e2 : fl (x - gone) y x t = .ok fits t :=
+    (LeanSVM.Math.mulDiv64_ok_iff ..).mpr ⟨hpos, by rw [hfits, sub_toNat hle], rfl⟩
   have e3 : lesser lp fits > 0 := lt_toNat.mpr (by rw [show (0 : UInt64).toNat = 0 from rfl]; omega)
   have e4 : checkedAdd64 stock (lp - lesser lp fits) t = .ok (stock + (lp - lesser lp fits)) t := by
     rw [checkedAdd64_eq, ite_eq_left (by omega)]
-  refine ⟨⟨x - x0, lesser lp fits, stock + (lp - lesser lp fits)⟩, ?_, ?_⟩
+  refine ⟨⟨x - gone, lesser lp fits, stock + (lp - lesser lp fits)⟩, ?_, ?_⟩
   · simp only [openPool, bind_apply, e1, e2, e3, e4, require_apply, decide_true, ite_true, pure_apply]
-  · show 10 ^ 6 ≤ (lesser lp fits).toNat
+  · show 9 * lp.toNat / 10 ≤ (lesser lp fits).toNat ∧ 0 < (lesser lp fits).toNat
     omega
 
 /-! ## 5. No coin appears and none is lost (I1, I2) -/
 
-/- The coins that must be in the coin vault: those for sale, those kept for the pool, and the vault's own (I1). All other
-coins, `10 ^ 15 - kept`, belong to other people (I2). -/
-def kept (y yEnd lp stock : Nat) : Nat := (y - yEnd) + lp + stock
+/- The coins that must be in the coin vault: those for sale, those kept for the coin's own pool (`lp`) and for the one on Raydium (`out`),
+and the vault's own (I1). All other coins, `10 ^ 15 - kept`, belong to other people (I2). -/
+def kept (y yEnd lp out stock : Nat) : Nat := (y - yEnd) + lp + out + stock
 
 /- Coins that the vault gives to the curve stay in the coin vault. -/
-theorem kept_give {y yEnd lp stock m : Nat} (hy : yEnd ≤ y) (hm : m ≤ stock) :
-    kept (y + m) yEnd lp (stock - m) = kept y yEnd lp stock := by
+theorem kept_give {y yEnd lp out stock m : Nat} (hy : yEnd ≤ y) (hm : m ≤ stock) :
+    kept (y + m) yEnd lp out (stock - m) = kept y yEnd lp out stock := by
   unfold kept
   omega
 
 /- Coins that the vault takes from those for sale stay in the coin vault. -/
-theorem kept_take {y yEnd lp stock m : Nat} (hm : m ≤ y - yEnd) :
-    kept (y - m) yEnd lp (stock + m) = kept y yEnd lp stock := by
+theorem kept_take {y yEnd lp out stock m : Nat} (hm : m ≤ y - yEnd) :
+    kept (y - m) yEnd lp out (stock + m) = kept y yEnd lp out stock := by
   unfold kept
   omega
 
 /- What the vault sells on the curve only moves from its own coins to those for sale. -/
-theorem sellCoins_kept {x y stock n : UInt64} {c : Curve} (h : sellCoins x y stock n s = .ok c s') {yEnd lp : Nat}
-    (hy : yEnd ≤ y.toNat) : kept c.y.toNat yEnd lp c.stock.toNat = kept y.toNat yEnd lp stock.toNat := by
+theorem sellCoins_kept {x y stock n : UInt64} {c : Curve} (h : sellCoins x y stock n s = .ok c s') {yEnd lp out : Nat}
+    (hy : yEnd ≤ y.toNat) : kept c.y.toNat yEnd lp out c.stock.toNat = kept y.toNat yEnd lp out stock.toNat := by
   obtain ⟨_, _, hy', hstock, _⟩ := sellCoins_ok h
   rw [hy', hstock]
   exact kept_give hy (Nat.min_le_right _ _)
 
 /- What the vault buys on the curve only moves from the coins for sale to its own. -/
-theorem buyCoins_kept {x y stock n : UInt64} {c : Curve} (h : buyCoins x y stock n s = .ok c s') {yEnd lp : Nat}
-    (hn : n.toNat ≤ y.toNat - yEnd) : kept c.y.toNat yEnd lp c.stock.toNat = kept y.toNat yEnd lp stock.toNat := by
+theorem buyCoins_kept {x y stock n : UInt64} {c : Curve} (h : buyCoins x y stock n s = .ok c s') {yEnd lp out : Nat}
+    (hn : n.toNat ≤ y.toNat - yEnd) : kept c.y.toNat yEnd lp out c.stock.toNat = kept y.toNat yEnd lp out stock.toNat := by
   obtain ⟨_, _, hy, hstock, _⟩ := buyCoins_ok h
   rw [hy, hstock]
   exact kept_take hn
 
-/- A buy takes exactly the buyer's coins out of the coin vault. -/
+/- A buy takes exactly the buyer's coins out of the coin vault. Of those that leave the curve he gets `given`, and the vault keeps `left` as
+its own. -/
 theorem spotBuy_kept {x y yEnd status amount : UInt64} {b : Bought}
-    (h : spotBuy x y yEnd status amount s = .ok b s') (hs : status = 1 ∨ yEnd = 0) {lp stock : Nat} :
-    kept (y.toNat - b.out.toNat) yEnd.toNat lp stock + b.out.toNat = kept y.toNat yEnd.toNat lp stock := by
+    (h : spotBuy x y yEnd status amount s = .ok b s') (hs : status = 1 ∨ yEnd = 0) {lp out stock given left : Nat}
+    (hall : given + left = b.out.toNat) :
+    kept (y.toNat - b.out.toNat) yEnd.toNat lp out (stock + left) + given = kept y.toNat yEnd.toNat lp out stock := by
   have hout := spotBuy_out h
   have hend := spotBuy_end h hs
   unfold kept
   omega
 
 /- A sale puts exactly the seller's coins into the coin vault. -/
-theorem spotSell_kept {y yEnd lp stock amount : Nat} (hy : yEnd ≤ y) :
-    kept (y + amount) yEnd lp stock = kept y yEnd lp stock + amount := by
+theorem spotSell_kept {y yEnd lp out stock amount : Nat} (hy : yEnd ≤ y) :
+    kept (y + amount) yEnd lp out stock = kept y yEnd lp out stock + amount := by
   unfold kept
   omega
 
-/- When the pool opens, every coin that was kept for it is in the pool or belongs to the vault. -/
-theorem openPool_kept {x y x0 lp stock : UInt64} {c : Curve} (h : openPool x y x0 lp stock s = .ok c s') :
-    kept c.y.toNat 0 0 c.stock.toNat = kept y.toNat y.toNat lp.toNat stock.toNat := by
+/- When the coin's own pool opens, every coin that was kept for it is in the pool or belongs to the vault. -/
+theorem openPool_kept {x y x0 lp stock : UInt64} {c : Curve} (h : openPool x y x0 lp stock s = .ok c s') {out : Nat} :
+    kept c.y.toNat 0 0 out c.stock.toNat = kept y.toNat y.toNat lp.toNat out stock.toNat := by
   obtain ⟨_, _, _, hy, _, hstock, _⟩ := openPool_ok h
   have hle : c.y.toNat ≤ lp.toNat := by
     rw [hy]
@@ -326,22 +368,26 @@ theorem openPool_kept {x y x0 lp stock : UInt64} {c : Curve} (h : openPool x y x
   unfold kept
   omega
 
-/- The whole buy of the last coins, with the opening of the pool in it, takes exactly the buyer's coins out of the coin
-vault. -/
-theorem lastBuy_kept {x y yEnd status amount x' y' x0 lp stock : UInt64} {b : Bought} {c : Curve} {s1 s1' : SvmState}
-    (hb : spotBuy x y yEnd status amount s = .ok b s1) (hl : b.last = 1) (hy : y'.toNat = y.toNat - b.out.toNat)
-    (hc : openPool x' y' x0 lp stock s1' = .ok c s') :
-    kept c.y.toNat 0 0 c.stock.toNat + b.out.toNat = kept y.toNat yEnd.toNat lp.toNat stock.toNat := by
+/- The whole buy of the last coins, with the end of the sale in it, takes exactly the buyer's coins out of the coin vault. Of the coins that
+were kept for Raydium `coins` wait for the move, and the vault gets the others before the coin's own pool opens. -/
+theorem lastBuy_kept {x y yEnd status amount x' y' gone lp out coins stock stock' : UInt64} {b : Bought} {c : Curve} {given left : Nat}
+    {s1 s1' : SvmState} (hb : spotBuy x y yEnd status amount s = .ok b s1) (hl : b.last = 1) (hy : y'.toNat = y.toNat - b.out.toNat)
+    (hall : given + left = b.out.toNat) (hcoins : coins.toNat ≤ out.toNat)
+    (hstock : stock'.toNat = stock.toNat + left + (out.toNat - coins.toNat)) (hc : openPool x' y' gone lp stock' s1' = .ok c s') :
+    kept c.y.toNat 0 0 coins.toNat c.stock.toNat + given = kept y.toNat yEnd.toNat lp.toNat out.toNat stock.toNat := by
   obtain ⟨hs, hlast⟩ := spotBuy_last hb hl
-  rw [openPool_kept hc, ← spotBuy_kept hb (.inl hs), hy, hlast]
+  rw [openPool_kept hc, ← spotBuy_kept hb (.inl hs) hall, hy, hlast]
+  unfold kept
+  omega
 
 /- However the other people divide the sale of all their coins, together they get no more than the claim. `x'` is the money
-that the curve still has when all these coins are in its reserve; the product did not fall on the way (I3). -/
-theorem claimOf_most {x y yEnd lp stock claim : UInt64} (h : claimOf x y yEnd lp stock s = .ok claim s') {x' : Nat}
-    (hx : x.toNat * y.toNat ≤ x' * (y.toNat + (10 ^ 15 - kept y.toNat yEnd.toNat lp.toNat stock.toNat))) :
+that the curve still has when all these coins are in its reserve; the product did not fall on the way (I3). `both` are the coins that are
+kept for the two pools. -/
+theorem claimOf_most {x y yEnd both stock claim : UInt64} (h : claimOf x y yEnd both stock s = .ok claim s') {x' lp out : Nat}
+    (hboth : both.toNat = lp + out) (hx : x.toNat * y.toNat ≤ x' * (y.toNat + (10 ^ 15 - kept y.toNat yEnd.toNat lp out stock.toNat))) :
     x.toNat - x' ≤ claim.toNat := by
   obtain ⟨_, _, hd, hclaim, _⟩ := claimOf_ok h
-  rw [Nat.sub_sub, Nat.sub_sub, ← Nat.add_assoc] at hd hclaim
+  rw [hboth, Nat.sub_sub, Nat.sub_sub, ← Nat.add_assoc, ← Nat.add_assoc] at hd hclaim
   rw [hclaim]
   refine (Nat.le_div_iff_mul_le hd).mpr ?_
   rw [Nat.sub_mul, Nat.mul_add]

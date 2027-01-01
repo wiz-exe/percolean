@@ -2,81 +2,100 @@
 
 Launch a coin on Solana. Long it or short it from the first minute.
 
-percolean is a launchpad in which every coin comes with its own perpetual market. Whoever launches a coin picks 2x, 3x or 5x, and
-in the next slot anybody can open a leveraged long or short on it, without an expiry date. Both programs are written in Lean 4 and
-compiled to Solana bytecode with a certificate that Lean's kernel has checked.
+percolean is a launchpad in which every coin comes with its own perpetual market. Whoever launches a coin picks 2x, 3x or 5x, and as soon as
+people have bought it anybody can open a leveraged long or short on it, without an expiry date. Everything is paid in SOL. Both programs are
+written in Lean 4. With every build the compiler checks that the Solana bytecode does what the Lean program says.
 
 Site: [percolean.dev](https://percolean.dev)
 
 ## How it works
 
-- **A coin is sold on a curve.** One billion coins, $2,978 for all of them at the start and $43,745 when the curve is sold out. After
-  that the coin trades in a pool in the same account. Nothing migrates, and nobody can take the pool out.
-- **A vault takes the other side of every perp trade.** Someone opens a long of 10,000 coins, and in the same instruction the vault
-  buys 10,000 coins on the curve and holds them until the long ends. So the vault earns the spread and does not bet on the price,
-  and demand for longs moves the chart like demand for the coin.
-- **Percolator does the risk.** Toly's engine holds all collateral, margins, positions and liquidations. A user has one portfolio with
-  cross margin for up to eight markets. Every coin has its own market and its own vault, so a market that fails does not touch the
-  others.
-- **Whoever crashes the price pays for it.** A sale that would cost the vault more than a small free part pays the difference.
+- **A coin is sold on a curve.** One billion coins, 28 SOL for all of them at the start and 407 SOL when the curve is sold out. Until then
+  people have put in 80 SOL.
+- **Then most of that moves to Raydium,** where wallets and other programs find the coin: 60 SOL into a pool there, and 20 SOL into a pool
+  of its own, where longs and shorts go on. Nobody can take either of them out. The own pool has no instruction for that, and the LP tokens
+  of the other one are burned.
+- **A vault takes the other side of every perp trade.** Someone opens a long of 10,000 coins, and in the same instruction the vault buys
+  10,000 coins on the curve and holds them until the long ends. So the vault earns the spread and does not bet on the price, and demand for
+  longs moves the chart like demand for the coin.
+- **Percolator does the risk.** This engine by Anatoly Yakovenko holds all collateral, margins and positions, and closes what is broke. A
+  user has one portfolio with cross margin for up to eight markets. Every coin has its own market and its own vault, so a market that fails
+  does not touch the others. But a loss in one coin can take the margin of a position in another one.
+- **The price for longs and shorts is slower than the chart.** It is the price at which the vault could end all its contracts on the curve,
+  and it needs at least 30 seconds at 2x and 60 at 5x to double or to halve. So there are about 9 seconds to take over a position before it
+  is worth nothing. Behind a large trade a new position has to wait, and sometimes a closing too.
+- **Whoever moves the price far in one trade pays for it.** A sale while others are long, or a purchase while others are short, that would
+  cost the vault more than a small free part pays the difference.
+- **Fees pay for broke positions.** What a position that went broke still owes comes from an account of fees, which starts with 0.01 SOL. If
+  that is empty, the longs and shorts of this coin end and the winners get less. Behind broke shorts the vault can lose up to about 0.2% of
+  the money in the curve, and if it has nothing else the last sellers lack that.
 
 | | |
 |---|---|
-| Spot fee | 1%: 40% vault, 30% creator, 30% protocol |
-| Perps | 0.5% spread per side. No funding, no other fee |
-| Open longs, open shorts | each up to 3% of the coins that the curve still has |
+| Spot fee | 1%, half for the creator and half for the protocol. On Raydium each of them gets 0.46% and the rest stays there |
+| Perps | 0.5% spread per side, all of it for the vault, no funding. Taking over a position below its maintenance margin brings 4% of it, out of that margin |
+| Open longs, open shorts | each up to 1.47 million coins until the coin's own pool opens, then up to 3% of the coins in it |
 | Vault | 5% of the supply |
-| Collateral | USDC |
+| Collateral | SOL |
 
-Nobody has power over a launched coin. The admin key only sets the terms of later launches.
+No instruction gives anybody power over the money of a launched coin. The admin only sets the terms of later launches, names the account for
+the protocol's fees and chooses which of Raydium's tables of fees the next pools get. But both programs can be upgraded, and whoever holds
+that right can replace them, and with them every promise made here. The same goes for Raydium and the pool there.
 
 [SPEC.md](SPEC.md) has every rule, number and account, and the risks that belong to the design.
 
 ## Status
 
-Not audited. Trade what you can afford to lose.
+Not audited, and not on mainnet yet. Trade what you can afford to lose.
 
-Percolator calls itself research software, and the launchpad is new. A keeper has to run at all times. Anybody may run one, it is in
-[keeper](keeper).
+Percolator calls itself research software, and the launchpad is new. A keeper has to run at all times, a program that sends prices and
+closes positions that run out of margin. Anybody may run one, it is in [keeper](keeper). Somebody with enough money can move the price of a
+small coin against the leveraged positions of others. What that costs, and what else can go wrong, is in [SPEC.md](SPEC.md), section 8.
 
 ## What is here
 
 | | |
 |---|---|
-| [programs/pad](programs/pad) | the launchpad: launch, curve and pool, vault, matcher and price source |
-| [programs/core](programs/core) | our build of Percolator Core. Three of its operations are narrower than upstream |
+| [programs/pad](programs/pad) | the launchpad: launch, curve and pool, vault, matcher and price source, the move to Raydium |
+| [programs/core](programs/core) | our build of Percolator Core. One of its operations also takes SOL, and three are narrower than upstream |
 | [sdk](sdk) | TypeScript: addresses, instructions, reads, and the exact result of an action before it is sent |
-| [keeper](keeper) | sends prices, takes over thin positions, closes broke ones |
+| [keeper](keeper) | sends prices, takes over positions that run out of margin, closes broke ones, moves coins that are sold out |
 | [app](app) | the site, Next.js |
-| [tests](tests) | both programs on LiteSVM, an exact model beside them, and a search for attacks |
-| [docs](docs) | the engine's records, the site, the local chain |
+| [tests](tests) | both programs on LiteSVM, which is Solana in one process, an exact model beside them, and a search for attacks |
+| [scripts](scripts) | build, local chain, one coin from launch to claim, deployment |
+| [networks](networks) | the addresses of each network |
+| [docs](docs) | the engine's records, the attack search, the site, the local chain, the way to mainnet |
 
 ## Build and test
 
-Node 22.18 or later, Python 3.12 or later and, for the programs, Linux or WSL with [elan](https://github.com/leanprover/elan).
+Node 22.18 or later, Python 3.12 or later and, for the programs, Linux or WSL with [elan](https://github.com/leanprover/elan) and 6 GB of
+free memory. The launchpad takes up to 12 minutes, the core up to 35.
 
 ```
 bash scripts/build.sh pad
 bash scripts/build.sh core
+bash scripts/build.sh proofs                # every proof about the launchpad
 ```
 
-Both land in `build/`. The compiler writes a program only if Lean has checked the certificate for its bytecode.
+Both programs land in `build/`, where the tests look for them.
 
 ```
 npm install
+node scripts/raydium.ts                     # Raydium's program from mainnet, for the tests of the move
 python -m venv .venv
 .venv/bin/pip install -r tests/requirements.txt
 
-.venv/bin/python tests/test_story.py        one coin from launch to close
-.venv/bin/python tests/test_model.py        random histories against the exact model
-npm test                                    SDK, keeper and site
+.venv/bin/python tests/test_story.py        # one coin from launch to close
+.venv/bin/python tests/test_model.py        # random histories against the exact model
+npm test                                    # SDK, keeper and site
 ```
 
-[docs/LOCAL.md](docs/LOCAL.md) starts a chain on your own computer with both programs, play money and test wallets, and the site on
-top of it.
+On Windows the folder is `.venv/Scripts` and not `.venv/bin`.
+
+[docs/LOCAL.md](docs/LOCAL.md) starts a chain on your own computer with both programs, play money and test wallets, and the site on top of
+it.
 
 ## Thanks
 
-[Percolator](https://github.com/aeyakovenko/percolator-lean) and [lean-svm](https://github.com/aeyakovenko/lean-svm) by Anatoly
-Yakovenko, [Lean Solana Kit](https://github.com/Lean-Client/lean-solana-kit) by MidTermDev. [NOTICE](NOTICE) says which parts come from
-where.
+[Percolator](https://github.com/aeyakovenko/percolator-lean) and [lean-svm](https://github.com/aeyakovenko/lean-svm) by Anatoly Yakovenko,
+[Lean Solana Kit](https://github.com/Lean-Client/lean-solana-kit) by MidTermDev. [NOTICE](NOTICE) says which parts come from where.
