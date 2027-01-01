@@ -1,13 +1,13 @@
 {
   "name": "mainnet",
   "rpc": "https://api.mainnet-beta.solana.com",
-  "pad": "",
-  "core": "",
-  "admin": "",
-  "treasury": "",
-  "table": "",
+  "pad": "2wBEJAecXgSCBqLFW5P7DtSf5GD4AxYnESshM989CwJp",
+  "core": "JCVmLZvLoTypuRBTSfafJ9Cckxp4HLmhh173Yun1eXGf",
+  "admin": "FvAtSLHdv53xeF3gLGa1JRk4Nok9NCdZVqoNcGoCGxFq",
+  "treasury": "WiZzRWrGw8QTqLSAojzuZQ6jv2cba4QRB6n9WMiVUzQ",
+  "table": "CuLD4ENGWfTm8n319aogP47tzq4MbAYekxhr1zXHAond",
   "sha256": {
-    "pad": "",
-    "core": ""
+    "pad": "2cf30cda33c2539670e6df78de214cffdacec8955a666784670eac109fc3301d",
+    "core": "9ab2cb7217174169465a2185dca6642e683a1c365acaa811ad9d83f0125d6aff"
   }
 }

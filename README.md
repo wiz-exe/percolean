@@ -46,7 +46,10 @@ that right can replace them, and with them every promise made here. The same goe
 
 ## Status
 
-Not audited, and not on mainnet yet. Trade what you can afford to lose.
+On mainnet since 1 January 2027, at the addresses in [networks/mainnet.json](networks/mainnet.json). The file also has the sha256 of both
+programs, and `scripts/build.sh` gives the same bytes on every computer. The right to change them is still with the key that deployed them.
+
+Not audited. Trade what you can afford to lose.
 
 Percolator calls itself research software, and the launchpad is new. A keeper has to run at all times, a program that sends prices and
 closes positions that run out of margin. Anybody may run one, it is in [keeper](keeper). Somebody with enough money can move the price of a
